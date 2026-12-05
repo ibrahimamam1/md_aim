@@ -25,6 +25,7 @@
 #   bash scripts/run_danger_horizon_sweep.sh
 #   MODE=exp_b DANGER_GAMMAS="0.70 0.80 0.85" bash scripts/run_danger_horizon_sweep.sh
 #   TIMESTEPS=400000 N_SIMS=100 bash scripts/run_danger_horizon_sweep.sh
+#   SUMO_PORT=8813 bash scripts/run_danger_horizon_sweep.sh   # pin the SUMO port
 # ==============================================================================
 set -e
 
@@ -62,6 +63,13 @@ else
     RECORD_FLAG="--no_record_episodes"
 fi
 
+# SUMO base port (default: a free port per simulation). Set SUMO_PORT to pin it.
+PORT=${SUMO_PORT:-}
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
+
 echo "========================================================================"
 echo " MD-AIM Danger Horizon Floor Sweep"
 echo " Python        : ${PYTHON_CMD}"
@@ -95,6 +103,7 @@ for gsd in ${DANGER_GAMMAS}; do
         --seed "${SEED}" \
         --gap_penalty_weight "${GAP_PENALTY_WEIGHT}" \
         --checkpoint_dir "${CKPT_DIR}" \
+        ${PORT_FLAG} \
         --note "danger_horizon_sweep mode=${MODE} g0=${GAMMA_0} gsd=${gsd} seed=${SEED} steps=${TIMESTEPS}"
 
     if [ ! -f "${CKPT_DIR}/final_model.zip" ]; then
@@ -109,7 +118,8 @@ for gsd in ${DANGER_GAMMAS}; do
         --n_sims "${N_SIMS}" \
         --seed "${SEED}" \
         --output_dir "${EVAL_DIR}" \
-        ${RECORD_FLAG}
+        ${RECORD_FLAG} \
+        ${PORT_FLAG}
 done
 
 echo ""

@@ -13,6 +13,7 @@
 #   bash scripts/run_baseline_gamma_sweep.sh
 #   TIMESTEPS=200000 N_SIMS=100 bash scripts/run_baseline_gamma_sweep.sh
 #   GAMMAS="0.95 0.99" bash scripts/run_baseline_gamma_sweep.sh   # subset / rerun
+#   SUMO_PORT=8813 bash scripts/run_baseline_gamma_sweep.sh       # pin the SUMO port
 #
 # Notes:
 #   - Fixed seed across arms so only the discount factor varies.
@@ -50,6 +51,13 @@ else
     RECORD_FLAG="--no_record_episodes"
 fi
 
+# SUMO base port (default: a free port per simulation). Set SUMO_PORT to pin it.
+PORT=${SUMO_PORT:-}
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
+
 echo "========================================================================"
 echo " MD-AIM baseline gamma sweep"
 echo " Python    : ${PYTHON_CMD}"
@@ -80,6 +88,7 @@ for gamma in ${GAMMAS}; do
         --seed "${SEED}" \
         --gap_penalty_weight "${GAP_PENALTY_WEIGHT}" \
         --checkpoint_dir "${CKPT_DIR}" \
+        ${PORT_FLAG} \
         --note "baseline_gamma_sweep g0=${gamma} seed=${SEED} steps=${TIMESTEPS}"
 
     if [ ! -f "${CKPT_DIR}/final_model.zip" ]; then
@@ -94,7 +103,8 @@ for gamma in ${GAMMAS}; do
         --n_sims "${N_SIMS}" \
         --seed "${SEED}" \
         --output_dir "${EVAL_DIR}" \
-        ${RECORD_FLAG}
+        ${RECORD_FLAG} \
+        ${PORT_FLAG}
 done
 
 echo ""

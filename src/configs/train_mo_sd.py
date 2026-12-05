@@ -94,9 +94,10 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=128, help="Minibatch size.")
     parser.add_argument("--learning_rate", type=float, default=3e-4, help="Fixed learning rate (no annealing).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
-    parser.add_argument("--port", type=int, default=None,
-                        help="SUMO/traci port (default: an automatically chosen free port). "
-                             "With --num_workers > 1, workers use consecutive ports starting here.")
+    parser.add_argument("--port", type=int, default=(os.environ.get("SUMO_PORT") or None),
+                        help="SUMO/traci port (default: an automatically chosen free port, or "
+                             "$SUMO_PORT when set). With --num_workers > 1, workers use "
+                             "consecutive ports starting here.")
 
     # Network / Model
     parser.add_argument("--version", type=str, default="attention_continuous",

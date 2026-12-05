@@ -5,6 +5,7 @@
 #
 #   bash scripts/wandb_lr_sweep.sh              # create sweep + 1 agent
 #   AGENTS=4 bash scripts/wandb_lr_sweep.sh     # create sweep + 4 parallel agents
+#   SUMO_PORT=8813 bash scripts/wandb_lr_sweep.sh   # pin the SUMO port
 #
 # Prerequisites (checked below):
 #   1. wandb actually importable (a local ./wandb artifacts dir can shadow the
@@ -27,10 +28,17 @@ else
     PYTHON_CMD="python"
 fi
 
+# SUMO port (optional). The sweep agents launch src/configs/train_mo_sd.py via
+# the W&B sweep command, so no CLI flag can be injected here: the port is passed
+# through the environment instead (train_mo_sd.py falls back to $SUMO_PORT).
+# Unset = a free port per worker.
+export SUMO_PORT="${SUMO_PORT:-}"
+
 echo "========================================================================"
 echo " MD-AIM W&B learning-rate sweep"
 echo " Python    : ${PYTHON_CMD}"
 echo " Sweep cfg : scripts/sweep_lr.yaml"
+echo " SUMO port : ${SUMO_PORT:-auto}"
 echo "========================================================================"
 
 # --- Preflight 1: real wandb importable (not shadowed by ./wandb dir) --------

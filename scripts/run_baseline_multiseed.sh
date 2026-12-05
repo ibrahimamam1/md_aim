@@ -74,16 +74,18 @@ can be interrupted and re-run to resume without starting over.
 Options:
   -g, --gamma GAMMA     Fixed baseline discount factor in (0, 1). Required.
   -n, --n_runs N        Number of independent training runs. Required.
+      --port PORT       SUMO base port (default: a free port per simulation).
   -h, --help            Show this help.
 
 Environment overrides: TIMESTEPS, NUM_WORKERS, LEARNING_RATE,
 GAP_PENALTY_WEIGHT, N_SIMS, SCENARIOS, SEED, EVAL_SEED, RECORD_EPISODES,
-OUT_DIR, CKPT_ROOT.
+OUT_DIR, CKPT_ROOT, SUMO_PORT.
 EOF
 }
 
 GAMMA=""
 N_RUNS=""
+PORT_ARG=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -g|--gamma)
@@ -102,6 +104,15 @@ while [ $# -gt 0 ]; do
             ;;
         --n-runs=*|--n_runs=*)
             N_RUNS="${1#*=}"
+            shift
+            ;;
+        --port)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 2; }
+            PORT_ARG="$2"
+            shift 2
+            ;;
+        --port=*)
+            PORT_ARG="${1#*=}"
             shift
             ;;
         -h|--help)
@@ -159,6 +170,12 @@ N_SIMS=${N_SIMS:-200}
 SCENARIOS=${SCENARIOS:-"S1 S2 S3 S4 S5"}
 BASE_SEED=${SEED:-42}
 EVAL_SEED=${EVAL_SEED:-42}
+# SUMO base port (default: a free port per simulation)
+PORT="${PORT_ARG:-${SUMO_PORT:-}}"
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
 
 OUT_DIR=${OUT_DIR:-"output/baseline_multiseed_g0_${GAMMA}"}
 CKPT_ROOT=${CKPT_ROOT:-"checkpoints/mo_sd/baseline_multiseed_g0_${GAMMA}"}
@@ -344,6 +361,7 @@ for i in $(seq 0 $((N_RUNS - 1))); do
             --seed "$RUN_SEED" \
             --gap_penalty_weight "$GAP_PENALTY_WEIGHT" \
             --checkpoint_dir "$CKPT_DIR" \
+            ${PORT_FLAG} \
             --note "baseline_multiseed g0=${GAMMA} run=${RUN_TAG} seed=${RUN_SEED} steps=${TIMESTEPS}"
 
         if [ ! -f "$CKPT_FILE" ]; then
@@ -361,7 +379,8 @@ for i in $(seq 0 $((N_RUNS - 1))); do
         --n_sims "$N_SIMS" \
         --seed "$EVAL_SEED" \
         --output_dir "$RUN_DIR" \
-        ${RECORD_FLAG}
+        ${RECORD_FLAG} \
+        ${PORT_FLAG}
 
     if [ ! -f "$SUMMARY_JSON" ]; then
         echo "ERROR: evaluation finished but ${SUMMARY_JSON} is missing." >&2

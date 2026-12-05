@@ -31,6 +31,38 @@ else
     PYTHON_CMD="python"
 fi
 
+RUN_TRAIN_ALL=0
+CLI_PORT=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --train-all)
+            RUN_TRAIN_ALL=1
+            shift
+            ;;
+        --port)
+            [ $# -ge 2 ] || { echo "ERROR: --port requires a value." >&2; exit 2; }
+            CLI_PORT="$2"
+            shift 2
+            ;;
+        --port=*)
+            CLI_PORT="${1#*=}"
+            shift
+            ;;
+        *)
+            echo "WARNING: ignoring unknown argument '$1'." >&2
+            shift
+            ;;
+    esac
+done
+
+# SUMO base port (default: a free port per simulation). Override with --port
+# or the SUMO_PORT environment variable.
+PORT="${CLI_PORT:-${SUMO_PORT:-}}"
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
+
 echo "========================================================================"
 echo " MD-AIM: Multi-Objective, State-Dependent Discounting Framework"
 echo " Python: ${PYTHON_CMD}"
@@ -63,6 +95,7 @@ run_pipeline() {
         --mode "${mode}" \
         --timesteps "${timesteps}" \
         ${extra_args} \
+        ${PORT_FLAG} \
         --note "${tag}"
 
     # Locate the most recently saved checkpoint for this run
@@ -74,12 +107,13 @@ run_pipeline() {
             --scenarios S1 S2 S3 S4 S5 \
             --n_sims 15 \
             --seed 42 \
+            ${PORT_FLAG} \
             --output_dir "output/eval_${mode}_${tag}"
     fi
 }
 
 # Check if user requested training run
-if [ "$1" == "--train-all" ]; then
+if [ "${RUN_TRAIN_ALL}" = "1" ]; then
     echo ""
     echo ">>> Step 3: Starting Full Experimental Campaign..."
 
@@ -114,6 +148,6 @@ echo ""
 echo "========================================================================"
 echo " Framework setup and diagnostics completed successfully."
 echo " To launch the complete training campaign, run:"
-echo "   bash scripts/run_all_experiments.sh --train-all"
+echo "   bash scripts/run_all_experiments.sh --train-all [--port <port>]"
 echo "========================================================================"
 

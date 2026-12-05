@@ -25,6 +25,7 @@
 #   GAMMA_0S="0.95 0.99" DANGER_GAMMAS="0.0 0.80" bash scripts/run_exp_a_gamma_grid_sweep.sh
 #   TIMESTEPS=400000 N_SIMS=100 bash scripts/run_exp_a_gamma_grid_sweep.sh
 #   GAMMA_0S="0.925" DANGER_GAMMAS="0.0" bash scripts/run_exp_a_gamma_grid_sweep.sh  # single arm
+#   SUMO_PORT=8813 bash scripts/run_exp_a_gamma_grid_sweep.sh     # pin the SUMO port
 # ==============================================================================
 set -e
 
@@ -57,6 +58,13 @@ if [ "${RECORD_EPISODES:-0}" = "1" ]; then
     RECORD_FLAG="--record_episodes"
 else
     RECORD_FLAG="--no_record_episodes"
+fi
+
+# SUMO base port (default: a free port per simulation). Set SUMO_PORT to pin it.
+PORT=${SUMO_PORT:-}
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
 fi
 
 N_ARMS=$(( $(echo ${GAMMA_0S} | wc -w) * $(echo ${DANGER_GAMMAS} | wc -w) ))
@@ -97,6 +105,7 @@ for g0 in ${GAMMA_0S}; do
             --seed "${SEED}" \
             --gap_penalty_weight "${GAP_PENALTY_WEIGHT}" \
             --checkpoint_dir "${CKPT_DIR}" \
+            ${PORT_FLAG} \
             --note "exp_a_grid_sweep g0=${g0} gsd=${gsd} seed=${SEED} steps=${TIMESTEPS}"
 
         if [ ! -f "${CKPT_DIR}/final_model.zip" ]; then
@@ -111,7 +120,8 @@ for g0 in ${GAMMA_0S}; do
             --n_sims "${N_SIMS}" \
             --seed "${SEED}" \
             --output_dir "${EVAL_DIR}" \
-            ${RECORD_FLAG}
+            ${RECORD_FLAG} \
+            ${PORT_FLAG}
     done
 done
 

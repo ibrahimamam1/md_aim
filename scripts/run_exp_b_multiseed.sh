@@ -90,6 +90,7 @@ Options:
       --gsd, --gamma_s_danger  Danger horizon floor γ_min in [0, gamma_0).
                                Default: 0.0.
   -n, --n_runs N               Number of independent training runs. Required.
+      --port PORT              SUMO base port (default: a free port per simulation).
   -h, --help                   Show this help.
 
 Positional form: two values mean <gamma_0> <N> (γ_min defaults to 0.0); three
@@ -97,13 +98,14 @@ values mean <gamma_0> <gamma_s_danger> <N>.
 
 Environment overrides: TIMESTEPS, NUM_WORKERS, LEARNING_RATE,
 GAP_PENALTY_WEIGHT, N_SIMS, SCENARIOS, SEED, EVAL_SEED, RECORD_EPISODES,
-OUT_DIR, CKPT_ROOT.
+OUT_DIR, CKPT_ROOT, SUMO_PORT.
 EOF
 }
 
 GAMMA_0=""
 GSD=""
 N_RUNS=""
+PORT_ARG=""
 POSITIONAL=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -132,6 +134,15 @@ while [ $# -gt 0 ]; do
             ;;
         --n-runs=*|--n_runs=*)
             N_RUNS="${1#*=}"
+            shift
+            ;;
+        --port)
+            [ $# -ge 2 ] || { echo "ERROR: $1 requires a value." >&2; exit 2; }
+            PORT_ARG="$2"
+            shift 2
+            ;;
+        --port=*)
+            PORT_ARG="${1#*=}"
             shift
             ;;
         -h|--help)
@@ -207,6 +218,12 @@ N_SIMS=${N_SIMS:-200}
 SCENARIOS=${SCENARIOS:-"S1 S2 S3 S4 S5"}
 BASE_SEED=${SEED:-42}
 EVAL_SEED=${EVAL_SEED:-42}
+# SUMO base port (default: a free port per simulation)
+PORT="${PORT_ARG:-${SUMO_PORT:-}}"
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
 
 TAG="exp_b_multiseed_g0_${GAMMA_0}_gsd_${GSD}"
 OUT_DIR=${OUT_DIR:-"output/${TAG}"}
@@ -397,6 +414,7 @@ for i in $(seq 0 $((N_RUNS - 1))); do
             --seed "$RUN_SEED" \
             --gap_penalty_weight "$GAP_PENALTY_WEIGHT" \
             --checkpoint_dir "$CKPT_DIR" \
+            ${PORT_FLAG} \
             --note "exp_b_multiseed g0=${GAMMA_0} gsd=${GSD} run=${RUN_TAG} seed=${RUN_SEED} steps=${TIMESTEPS}"
 
         if [ ! -f "$CKPT_FILE" ]; then
@@ -414,7 +432,8 @@ for i in $(seq 0 $((N_RUNS - 1))); do
         --n_sims "$N_SIMS" \
         --seed "$EVAL_SEED" \
         --output_dir "$RUN_DIR" \
-        ${RECORD_FLAG}
+        ${RECORD_FLAG} \
+        ${PORT_FLAG}
 
     if [ ! -f "$SUMMARY_JSON" ]; then
         echo "ERROR: evaluation finished but ${SUMMARY_JSON} is missing." >&2

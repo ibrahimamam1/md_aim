@@ -18,6 +18,7 @@
 #   N_SIMS=100 SEED=42 bash scripts/evaluate_exp_a_checkpoints.sh
 #   FORCE_RERUN=1 bash scripts/evaluate_exp_a_checkpoints.sh
 #   ARMS="exp_a_g0_0.90_g_s_danger_0.0 exp_a_g0_0.95_g_s_danger_0.80" bash scripts/evaluate_exp_a_checkpoints.sh
+#   SUMO_PORT=8813 bash scripts/evaluate_exp_a_checkpoints.sh   # pin the SUMO port
 # ==============================================================================
 set -e
 
@@ -56,6 +57,12 @@ SCENARIOS=${SCENARIOS:-"S1 S2 S3 S4 S5"}
 OUTPUT_BASE_DIR=${OUTPUT_BASE_DIR:-"output"}
 FORCE_RERUN=${FORCE_RERUN:-0}
 DRY_RUN=${DRY_RUN:-0}
+# SUMO base port (default: a free port per simulation)
+PORT=${SUMO_PORT:-}
+PORT_FLAG=""
+if [ -n "${PORT}" ]; then
+    PORT_FLAG="--port ${PORT}"
+fi
 
 # Episode recording during eval is OFF by default to avoid huge disk I/O (enable with RECORD_EPISODES=1)
 RECORD_FLAG=""
@@ -162,7 +169,7 @@ for arm in "${ARMS_TO_EVAL[@]}"; do
     fi
 
     if [ "${DRY_RUN}" = "1" ]; then
-        echo "  [DRY RUN] Would run: ${PYTHON_CMD} src/eval/evaluate_mo_sd.py --checkpoint ${ckpt_file} --scenarios ${SCENARIOS} --n_sims ${N_SIMS} --seed ${SEED} --output_dir ${EVAL_DIR} ${RECORD_FLAG}"
+        echo "  [DRY RUN] Would run: ${PYTHON_CMD} src/eval/evaluate_mo_sd.py --checkpoint ${ckpt_file} --scenarios ${SCENARIOS} --n_sims ${N_SIMS} --seed ${SEED} --output_dir ${EVAL_DIR} ${RECORD_FLAG} ${PORT_FLAG}"
         continue
     fi
 
@@ -174,7 +181,8 @@ for arm in "${ARMS_TO_EVAL[@]}"; do
         --n_sims "${N_SIMS}" \
         --seed "${SEED}" \
         --output_dir "${EVAL_DIR}" \
-        ${RECORD_FLAG}
+        ${RECORD_FLAG} \
+        ${PORT_FLAG}
 
     echo "  [DONE] Results saved to: ${EVAL_DIR}/"
 done
