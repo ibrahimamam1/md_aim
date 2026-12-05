@@ -243,6 +243,7 @@ def create_scenario_env(
     weight_l: float = 0.5,
     weight_s: float = 0.5,
     seed: Optional[int] = None,
+    port: Optional[int] = None,
     **env_kwargs,
 ):
     """
@@ -253,6 +254,8 @@ def create_scenario_env(
     scen_def = get_scenario_definition(scenario_id, root_dir)
     sim_params = deepcopy(scen_def["sim_params"])
     sim_params.render = render
+    if port is not None:
+        sim_params.port = int(port)
     if seed is not None:
         sim_params.seed = int(seed)
 

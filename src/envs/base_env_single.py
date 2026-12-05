@@ -80,8 +80,10 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         self.should_render = self.sim_params.render
         self.sim_params.render = False 
         
-        # Unique port generation to prevent collisions during parallel training
-        self.sim_params.port = sumolib.miscutils.getFreeSocketPort()
+        # Keep a caller-supplied port; otherwise generate a unique one to
+        # prevent collisions during parallel training.
+        if self.sim_params.port is None:
+            self.sim_params.port = sumolib.miscutils.getFreeSocketPort()
         
         self.time_counter = 0
         self.step_counter = 0

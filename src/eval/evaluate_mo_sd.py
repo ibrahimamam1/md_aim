@@ -56,6 +56,8 @@ def parse_args():
     parser.add_argument("--n_sims", type=int, default=20, help="Number of simulation runs per scenario.")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for traffic simulation and evaluation (default: 42).")
+    parser.add_argument("--port", type=int, default=None,
+                        help="SUMO/traci port (default: an automatically chosen free port).")
     parser.add_argument("--weights_l", nargs="+", type=float, default=[0.5],
                         help="List of efficiency weights w_l to test.")
     parser.add_argument("--render", action="store_true", default=False, help="Render SUMO simulation.")
@@ -156,6 +158,7 @@ def evaluate():
                             weight_l=w_l,
                             weight_s=w_s,
                             seed=s,
+                            port=args.port,
                         )
                     ])
 

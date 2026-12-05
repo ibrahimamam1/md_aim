@@ -94,6 +94,9 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=128, help="Minibatch size.")
     parser.add_argument("--learning_rate", type=float, default=3e-4, help="Fixed learning rate (no annealing).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--port", type=int, default=None,
+                        help="SUMO/traci port (default: an automatically chosen free port). "
+                             "With --num_workers > 1, workers use consecutive ports starting here.")
 
     # Network / Model
     parser.add_argument("--version", type=str, default="attention_continuous",
@@ -208,7 +211,7 @@ class MOTrafficCallback(BaseCallback):
         return True
 
 
-def create_env_factory(args, render=False):
+def create_env_factory(args, render=False, worker_idx=0):
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     net_file = os.path.join(root_dir, "networks", "100m_skewed_right_before_left.net.xml")
 
@@ -254,8 +257,12 @@ def create_env_factory(args, render=False):
                            "target_velocity": 55.0, "sort_vehicles": False},
         horizon=180, warmup_steps=5, sims_per_step=1, evaluate=False, clip_actions=True,
     )
+    port = getattr(args, "port", None)
+    if port is not None:
+        port = int(port) + int(worker_idx)
+
     sim_params = SumoParams(
-        port=None, sim_step=0.25, lateral_resolution=None, no_step_log=True,
+        port=port, sim_step=0.25, lateral_resolution=None, no_step_log=True,
         render=render, save_render=False, sight_radius=25, show_radius=False,
         pxpm=2, force_color_update=False, overtake_right=False, seed=args.seed,
         restart_instance=True, print_warnings=False, teleport_time=0, num_clients=1,
@@ -394,11 +401,11 @@ def train_run(cfg):
     set_random_seed(cfg.seed)
 
     # Vectorized environments
-    env_fn = create_env_factory(cfg)
     if cfg.num_workers > 1:
-        vec_env = SubprocVecEnv([env_fn for _ in range(cfg.num_workers)])
+        vec_env = SubprocVecEnv([create_env_factory(cfg, worker_idx=i)
+                                 for i in range(cfg.num_workers)])
     else:
-        vec_env = DummyVecEnv([env_fn])
+        vec_env = DummyVecEnv([create_env_factory(cfg)])
 
     # Policy kwargs
     if cfg.version == "attention_continuous":
