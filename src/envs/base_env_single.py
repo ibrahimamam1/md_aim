@@ -49,6 +49,103 @@ DEFAULT_INTERNAL_CONNECTIONS = {
     ('E#T-X', 'E#X-R'): ':X_2',
 }
 
+def port_is_available(port):
+    """True if a SUMO/traci listener could bind ``port`` right now."""
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # SUMO binds INADDR_ANY, and SO_REUSEADDR reproduces its behaviour for
+        # sockets left in TIME_WAIT, so this matches what SUMO will actually do.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _listening_inodes(port):
+    """Inodes of the listening TCP sockets bound to ``port`` (Linux only)."""
+    inodes = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                next(f)  # header
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 10 or parts[3] != "0A":  # 0A == LISTEN
+                        continue
+                    if int(parts[1].rsplit(":", 1)[1], 16) == int(port):
+                        inodes.add(parts[9])
+        except (OSError, StopIteration, ValueError, IndexError):
+            continue
+    return inodes
+
+
+def _proc_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return " ".join(raw.split("\x00")).strip()
+
+
+def port_owner(port):
+    """Best-effort ``(pid, cmdline)`` of the process listening on ``port``."""
+    inodes = _listening_inodes(port)
+    if not inodes:
+        return None
+    wanted = {"socket:[%s]" % inode for inode in inodes}
+    try:
+        pids = [int(entry) for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink("/proc/%d/fd/%s" % (pid, fd)) in wanted:
+                    return pid, _proc_cmdline(pid)
+            except OSError:
+                continue
+    return None
+
+
+def check_ports_available(ports):
+    """Raise RuntimeError naming every port in ``ports`` that is already taken.
+
+    A caller-supplied port only helps if nothing else is listening on it:
+    otherwise SUMO exits with "Address already in use" and traci retries for
+    ~10 s before giving up, which surfaces as a bare EOFError (or a broken
+    connection) when the env runs inside a SubprocVecEnv worker.
+    """
+    busy = [int(port) for port in ports if not port_is_available(port)]
+    if not busy:
+        return
+
+    details = []
+    for port in busy:
+        owner = port_owner(port)
+        if owner is None:
+            details.append("  port %d: already in use (owner not identifiable)" % port)
+        else:
+            pid, cmdline = owner
+            details.append("  port %d: pid %d: %s" % (port, pid, cmdline[:160] or "<unknown>"))
+
+    raise RuntimeError(
+        "SUMO/traci port(s) already in use, so SUMO cannot bind them:\n"
+        + "\n".join(details)
+        + "\nAnother SUMO/Flow run is probably still alive. Stop that process, or "
+          "choose a free --port / SUMO_PORT (multi-worker runs reserve "
+          "NUM_WORKERS consecutive ports starting at the given one)."
+    )
+
+
 class Env_N(gym.Env, metaclass=ABCMeta):
     """
     """
@@ -84,6 +181,10 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         # prevent collisions during parallel training.
         if self.sim_params.port is None:
             self.sim_params.port = sumolib.miscutils.getFreeSocketPort()
+        else:
+            # Fail fast and say who holds the port instead of letting SUMO
+            # silently retry and the worker die with an opaque EOFError.
+            check_ports_available([self.sim_params.port])
         
         self.time_counter = 0
         self.step_counter = 0

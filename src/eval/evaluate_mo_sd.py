@@ -27,6 +27,7 @@ from copy import deepcopy
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from src.scenarios.traffic_scenarios import get_scenario_definition, create_scenario_env
+from src.envs.base_env_single import check_ports_available
 from src.models.mo_sd_ppo import MOSDPPO
 from src.eval.episode_recorder import EpisodeRecorder, update_manifest
 from stable_baselines3.common.vec_env import DummyVecEnv
@@ -91,6 +92,14 @@ def kill_stray_sumo():
 def evaluate():
     args = parse_args()
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    # Fail fast if the pinned port is taken by another SUMO/Flow run.
+    if args.port is not None:
+        try:
+            check_ports_available([args.port])
+        except RuntimeError as exc:
+            print("\nERROR: %s\n" % exc)
+            sys.exit(2)
 
     checkpoint_path = args.checkpoint
     if not checkpoint_path.endswith(".zip"):

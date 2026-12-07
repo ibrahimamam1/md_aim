@@ -55,6 +55,7 @@ from stable_baselines3.common.utils import set_random_seed
 from types import SimpleNamespace
 
 from src.envs.alpha_env_mo_sd import AlphaEnv_MO_SD
+from src.envs.base_env_single import check_ports_available
 from src.models.attention_model import AttentionFeatureExtractor
 from src.models.mo_sd_models import MultiObjectiveActorCriticPolicy
 from src.models.mo_sd_ppo import MOSDPPO
@@ -400,6 +401,18 @@ def train_run(cfg):
 
     # Seed python / numpy / torch so sweep arms are reproducible
     set_random_seed(cfg.seed)
+
+    # Fail fast when a pinned port range is already taken. Otherwise SUMO exits
+    # on "Address already in use" after ~10 s of silent retries and the worker
+    # dies, which the caller only sees as a bare EOFError from the vec env.
+    if cfg.port is not None:
+        num_ports = cfg.num_workers if cfg.num_workers > 1 else 1
+        ports = [int(cfg.port) + idx for idx in range(num_ports)]
+        try:
+            check_ports_available(ports)
+        except RuntimeError as exc:
+            print("\nERROR: %s\n" % exc)
+            sys.exit(2)
 
     # Vectorized environments
     if cfg.num_workers > 1:
