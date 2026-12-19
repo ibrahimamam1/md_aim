@@ -1,32 +1,35 @@
 """
 traffic_scenarios.py
-────────────────────
-Suite of 5 evaluation traffic scenarios:
+--------------------
+Evaluation traffic scenarios S1..S5.
 
-  S1 — All Low:           All non-West edges (N, S, E) at low inflow (150 veh/h).
-  S2 — Mixed Medium-Low:  Two random non-West edges at medium (275 veh/h) and the other at low (150 veh/h).
-  S3 — All Medium:        All non-West edges (N, S, E) at medium inflow (275 veh/h).
-  S4 — Mixed Medium-High: Two random non-West edges at medium (275 veh/h) and the other at high (400 veh/h).
-  S5 — All High:          All non-West edges (N, S, E) at high inflow (400 veh/h).
+S1: All low (150 veh/h on N, S, E).
+S2: Mixed medium-low (two edges at 275, one fixed edge at 150).
+S3: All medium (275 veh/h on N, S, E).
+S4: Mixed medium-high (two edges at 275, one fixed edge at 400).
+S5: All high (400 veh/h on N, S, E).
 
-Note: The West edge (E#L-X) where the ego vehicle spawns has no background (NonRL)
-inflow by design; only the RL agent spawns there.
+The West edge (E#L-X) is the ego spawn edge. It has no background inflow.
 """
 
 import os
-import random
 import sys
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Tuple
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.append(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
 from networks.asymetric_random import AsymmetricRandomNetwork
-from networks.uniform_random import UniformRandomNetwork
-from networks.deterministic_scenario import DeterministicSouthNorthNetwork
 
 from flow.core.params import (
-    VehicleParams, NetParams, InitialConfig, TrafficLightParams,
-    EnvParams, SumoParams, SumoCarFollowingParams, InFlows,
+    VehicleParams,
+    NetParams,
+    InitialConfig,
+    TrafficLightParams,
+    EnvParams,
+    SumoParams,
+    SumoCarFollowingParams,
+    InFlows,
 )
 from flow.controllers import RLController, IDMController
 
@@ -36,36 +39,54 @@ HIGH_RATE = 400
 NON_WEST_EDGES = ("N", "S", "E")
 
 
-def build_inflows(traffic_rate: Dict[str, float], rl_prob: float = 0.8, warmup_steps: int = 50) -> InFlows:
-    """Helper to build InFlows from directional traffic rates (veh/hour).
-
-    Note: the West edge (E#L-X) is the RL agent's spawn edge, so no
-    background (NonRL) inflow is created there, regardless of traffic_rate["W"].
-    """
+def build_inflows(traffic_rate, rl_prob=0.8, warmup_steps=50):
+    """Builds InFlows from directional traffic rates (veh/hour)."""
     inflow = InFlows()
-    inflow.add(veh_type="NonRL", edge="E#T-X", probability=traffic_rate["N"] / 3600.0,
-               depart_lane=0, depart_speed=0, begin=1, color="green")
-    inflow.add(veh_type="NonRL", edge="E#R-X", probability=traffic_rate["E"] / 3600.0,
-               depart_lane=0, depart_speed=0, begin=1, color="green")
-    inflow.add(veh_type="NonRL", edge="E#D-X", probability=traffic_rate["S"] / 3600.0,
-               depart_lane=0, depart_speed=0, begin=1, color="green")
-    # No background traffic on the ego's spawn edge (West / E#L-X): no
-    # inflow is created there at all.
-
-    # RL agent spawns from West edge
-    inflow.add(veh_type="RL", edge="E#L-X", probability=rl_prob,
-               depart_lane=0, depart_speed=0, begin=warmup_steps, color="blue")
+    inflow.add(
+        veh_type="NonRL",
+        edge="E#T-X",
+        probability=traffic_rate["N"] / 3600.0,
+        depart_lane=0,
+        depart_speed=0,
+        begin=1,
+        color="green",
+    )
+    inflow.add(
+        veh_type="NonRL",
+        edge="E#R-X",
+        probability=traffic_rate["E"] / 3600.0,
+        depart_lane=0,
+        depart_speed=0,
+        begin=1,
+        color="green",
+    )
+    inflow.add(
+        veh_type="NonRL",
+        edge="E#D-X",
+        probability=traffic_rate["S"] / 3600.0,
+        depart_lane=0,
+        depart_speed=0,
+        begin=1,
+        color="green",
+    )
+    # No background traffic on the ego spawn edge (West / E#L-X).
+    inflow.add(
+        veh_type="RL",
+        edge="E#L-X",
+        probability=rl_prob,
+        depart_lane=0,
+        depart_speed=0,
+        begin=warmup_steps,
+        color="blue",
+    )
     return inflow
 
 
-def get_scenario_definition(scenario_id: str, root_dir: str) -> Dict[str, Any]:
-    """
-    Returns the complete parameter configuration for a specified scenario S1..S5.
-    """
+def get_scenario_definition(scenario_id, root_dir):
+    """Returns the complete parameter configuration for S1..S5."""
     scen = scenario_id.upper()
     net_dir = os.path.join(root_dir, "networks")
 
-    # Base physics parameters
     min_gap = 2.5
     max_accel = 2.6
     max_decel = 4.5
@@ -74,12 +95,10 @@ def get_scenario_definition(scenario_id: str, root_dir: str) -> Dict[str, Any]:
     sim_step = 0.25
     warmup_steps = 50
 
-    # Default network file
     net_file = os.path.join(net_dir, "100m_right_before_left.net.xml")
     net_class = AsymmetricRandomNetwork
     perception_radius_override = None
 
-    # Normal IDM parameters for background traffic
     non_rl_min_gap = 2.5
     non_rl_tau = 0.8
     non_rl_accel = 2.6
@@ -89,46 +108,54 @@ def get_scenario_definition(scenario_id: str, root_dir: str) -> Dict[str, Any]:
     non_rl_impatience = 0.0
 
     if scen == "S1":
-        # 1 - All low
         traffic_rates = {"N": LOW_RATE, "S": LOW_RATE, "W": 0, "E": LOW_RATE}
-        desc = f"S1 — All Low ({LOW_RATE} veh/h on N, S, E)"
+        desc = f"S1 - All Low ({LOW_RATE} veh/h on N, S, E)"
 
     elif scen == "S2":
-        # 2 - Mixed Medium Low: Two random edges are medium and the other is low
-        low_edge = random.choice(NON_WEST_EDGES)
+        # Fixed layout for reproducibility: N low, S and E medium.
+        low_edge = "N"
         traffic_rates = {
             edge: (LOW_RATE if edge == low_edge else MEDIUM_RATE)
             for edge in NON_WEST_EDGES
         }
         traffic_rates["W"] = 0
-        desc = f"S2 — Mixed Medium-Low (two random edges {MEDIUM_RATE} veh/h, one {LOW_RATE} veh/h)"
+        desc = (
+            f"S2 - Mixed Medium-Low (N {LOW_RATE} veh/h, S/E {MEDIUM_RATE} veh/h)"
+        )
 
     elif scen == "S3":
-        # 3 - All medium
-        traffic_rates = {"N": MEDIUM_RATE, "S": MEDIUM_RATE, "W": 0, "E": MEDIUM_RATE}
-        desc = f"S3 — All Medium ({MEDIUM_RATE} veh/h on N, S, E)"
+        traffic_rates = {
+            "N": MEDIUM_RATE,
+            "S": MEDIUM_RATE,
+            "W": 0,
+            "E": MEDIUM_RATE,
+        }
+        desc = f"S3 - All Medium ({MEDIUM_RATE} veh/h on N, S, E)"
 
     elif scen == "S4":
-        # 4 - Mixed Medium High: Two random edges are medium and the other is high
-        high_edge = random.choice(NON_WEST_EDGES)
+        # Fixed layout for reproducibility: N high, S and E medium.
+        high_edge = "N"
         traffic_rates = {
             edge: (HIGH_RATE if edge == high_edge else MEDIUM_RATE)
             for edge in NON_WEST_EDGES
         }
         traffic_rates["W"] = 0
-        desc = f"S4 — Mixed Medium-High (two random edges {MEDIUM_RATE} veh/h, one {HIGH_RATE} veh/h)"
+        desc = f"S4 - Mixed Medium-High (N {HIGH_RATE} veh/h, S/E {MEDIUM_RATE} veh/h)"
 
     elif scen == "S5":
-        # 5 - All High
-        traffic_rates = {"N": HIGH_RATE, "S": HIGH_RATE, "W": 0, "E": HIGH_RATE}
-        desc = f"S5 — All High ({HIGH_RATE} veh/h on N, S, E)"
+        traffic_rates = {
+            "N": HIGH_RATE,
+            "S": HIGH_RATE,
+            "W": 0,
+            "E": HIGH_RATE,
+        }
+        desc = f"S5 - All High ({HIGH_RATE} veh/h on N, S, E)"
 
     else:
         raise ValueError(f"Unknown scenario ID: {scenario_id}. Choose S1..S5.")
 
     inflows = build_inflows(traffic_rates, rl_prob=0.8, warmup_steps=warmup_steps)
 
-    # Vehicles setup
     vehicles = VehicleParams()
     rl_cfp = SumoCarFollowingParams(
         speed_mode=0,
@@ -144,7 +171,7 @@ def get_scenario_definition(scenario_id: str, root_dir: str) -> Dict[str, Any]:
         car_follow_model="IDM",
     )
     non_rl_cfp = SumoCarFollowingParams(
-        speed_mode=31,  # respects basic SUMO collision avoidance
+        speed_mode=31,
         accel=non_rl_accel,
         decel=non_rl_decel,
         sigma=0.0,
@@ -236,20 +263,15 @@ def get_scenario_definition(scenario_id: str, root_dir: str) -> Dict[str, Any]:
 
 
 def create_scenario_env(
-    scenario_id: str,
-    root_dir: str,
-    render: bool = False,
-    mode: str = "multi_objective",
-    weight_l: float = 0.5,
-    weight_s: float = 0.5,
-    seed: Optional[int] = None,
-    port: Optional[int] = None,
+    scenario_id,
+    root_dir,
+    render=False,
+    seed=None,
+    port=None,
     **env_kwargs,
 ):
-    """
-    Factory function instantiating an AlphaEnv_MO_SD configured for the specified scenario.
-    """
-    from src.envs.alpha_env_mo_sd import AlphaEnv_MO_SD
+    """Creates an AlphaEnv configured for the specified scenario."""
+    from src.envs.alpha_env import AlphaEnv
 
     scen_def = get_scenario_definition(scenario_id, root_dir)
     sim_params = deepcopy(scen_def["sim_params"])
@@ -267,17 +289,13 @@ def create_scenario_env(
         traffic_lights=TrafficLightParams(),
     )
 
-    env = AlphaEnv_MO_SD(
+    env = AlphaEnv(
         env_params=scen_def["env_params"],
         sim_params=sim_params,
         network=net,
         simulator="traci",
-        mode=mode,
-        weight_l=weight_l,
-        weight_s=weight_s,
         perception_radius_override=scen_def["perception_radius_override"],
         seed=seed,
         **env_kwargs,
     )
     return env
-

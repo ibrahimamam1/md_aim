@@ -18,7 +18,7 @@ from flow.core.util import ensure_dir
 # "No conflicting neighbor" sentinel for the raw-seconds safety gap (|d_eta|).
 # Matches the old normalized "1.0 = safe" convention: with the previous tanh
 # scaling, raw d_eta = 5 s encoded to ~0.76 and anything >= 5 s was treated as
-# fully separated. AlphaEnv_MO_SD re-exports this constant.
+# fully separated. AlphaEnv uses this constant.
 D_ETA_SAFE_SENTINEL = 5.0
 from flow.core.kernel import Kernel
 from flow.utils.exceptions import FatalFlowError
