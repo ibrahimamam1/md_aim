@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Train the single baseline agent.
+# Train the single baseline agent, then evaluate the final checkpoint.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -15,4 +15,4 @@ else
     PYTHON_CMD="python"
 fi
 
-exec "$PYTHON_CMD" src/configs/train_baseline.py "$@"
+exec "$PYTHON_CMD" src/run_baseline.py "$@"

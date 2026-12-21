@@ -7,7 +7,7 @@ The baseline uses:
   - Fixed discount gamma (0.99 by default)
   - Single value head
   - Standard PPO
-  - The 34-dim observation and scalar reward from AlphaEnv
+  - The 47-dim observation and scalar reward from AlphaEnv
 
 Usage:
   python src/configs/train_baseline.py
@@ -17,6 +17,7 @@ Usage:
 import argparse
 import json
 import os
+import random
 import sys
 from copy import deepcopy
 from datetime import datetime
@@ -57,14 +58,12 @@ def parse_args():
     parser.add_argument("--gamma", type=float, default=0.99,
                         help="Fixed discount factor.")
     # Reward parameters
-    parser.add_argument("--collision_penalty", type=float, default=-15.0,
+    parser.add_argument("--collision_penalty", type=float, default=-1.0,
                         help="Terminal collision penalty.")
-    parser.add_argument("--gap_penalty_weight", type=float, default=0.25,
-                        help="Weight of the dense |d_eta| safety penalty.")
-    parser.add_argument("--goal_reward", type=float, default=20.0,
+    parser.add_argument("--goal_reward", type=float, default=1.0,
                         help="Terminal goal reward.")
-    parser.add_argument("--waiting_penalty", type=float, default=-0.01,
-                        help="Per-step penalty while ego is nearly stopped.")
+    parser.add_argument("--progress_reward", type=float, default=0.001,
+                        help="Per-step reward when the agent moves forward.")
     # Training
     parser.add_argument("--timesteps", type=int, default=1000000,
                         help="Total training timesteps.")
@@ -84,6 +83,8 @@ def parse_args():
     # Logging and checkpoints
     parser.add_argument("--checkpoint_dir", type=str, default=None,
                         help="Checkpoint directory.")
+    parser.add_argument("--tensorboard_dir", type=str, default=None,
+                        help="TensorBoard log directory.")
     return parser.parse_args()
 
 
@@ -106,8 +107,6 @@ class BaselineTelemetryCallback(BaseCallback):
         self._sum_mean_jerk = 0.0
         self._sum_progress_reward = 0.0
         self._sum_goal_reward = 0.0
-        self._sum_time_penalty = 0.0
-        self._sum_gap_penalty = 0.0
         self._sum_collision_penalty = 0.0
         self._sum_total_reward = 0.0
 
@@ -132,8 +131,6 @@ class BaselineTelemetryCallback(BaseCallback):
 
             self._sum_progress_reward += float(tele.get("progress_reward", 0.0))
             self._sum_goal_reward += float(tele.get("goal_reward", 0.0))
-            self._sum_time_penalty += float(tele.get("time_penalty", 0.0))
-            self._sum_gap_penalty += float(tele.get("gap_penalty", 0.0))
             self._sum_collision_penalty += float(
                 tele.get("collision_penalty", 0.0)
             )
@@ -161,10 +158,6 @@ class BaselineTelemetryCallback(BaseCallback):
             )
             self.logger.record("rewards/goal_reward", self._sum_goal_reward / n)
             self.logger.record(
-                "rewards/time_penalty", self._sum_time_penalty / n
-            )
-            self.logger.record("rewards/gap_penalty", self._sum_gap_penalty / n)
-            self.logger.record(
                 "rewards/collision_penalty", self._sum_collision_penalty / n
             )
             self.logger.record("rewards/total_reward", self._sum_total_reward / n)
@@ -173,28 +166,28 @@ class BaselineTelemetryCallback(BaseCallback):
         return True
 
 
-def create_env_factory(args, render=False, worker_idx=0):
+def create_env_factory(args, worker_idx=0):
     root_dir = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
     net_file = os.path.join(
-        root_dir, "networks", "100m_skewed_right_before_left.net.xml"
+        root_dir, "networks", "100m_right_before_left.net.xml"
     )
 
-    # Training inflows: nominal high traffic on N, S, E; ego spawns from West.
+    # Training inflows: all medium (275 veh/h) on N, S, E; ego from West.
     inflow = InFlows()
-    inflow.add(veh_type="NonRL", edge="E#T-X", probability=400.0 / 3600.0,
+    inflow.add(veh_type="NonRL", edge="E#T-X", probability=275.0 / 3600.0,
                depart_lane=0, depart_speed=0, begin=1, color="green")
-    inflow.add(veh_type="NonRL", edge="E#R-X", probability=400.0 / 3600.0,
+    inflow.add(veh_type="NonRL", edge="E#R-X", probability=275.0 / 3600.0,
                depart_lane=0, depart_speed=0, begin=1, color="green")
-    inflow.add(veh_type="NonRL", edge="E#D-X", probability=400.0 / 3600.0,
+    inflow.add(veh_type="NonRL", edge="E#D-X", probability=275.0 / 3600.0,
                depart_lane=0, depart_speed=0, begin=1, color="green")
     inflow.add(veh_type="RL", edge="E#L-X", probability=0.3,
                depart_lane=0, depart_speed=0, begin=50, color="blue")
 
     vehicles = VehicleParams()
     rl_cfp = SumoCarFollowingParams(
-        speed_mode=0,
+        speed_mode=1,
         accel=2.6,
         decel=4.5,
         sigma=0.0,
@@ -202,12 +195,12 @@ def create_env_factory(args, render=False, worker_idx=0):
         min_gap=2.5,
         max_speed=55.0,
         speed_factor=1.0,
-        speed_dev=0.1,
+        speed_dev=0.0,
         impatience=0.0,
         car_follow_model="IDM",
     )
     non_rl_cfp = SumoCarFollowingParams(
-        speed_mode=0,
+        speed_mode=31,
         accel=2.6,
         decel=4.5,
         sigma=0.0,
@@ -215,7 +208,7 @@ def create_env_factory(args, render=False, worker_idx=0):
         min_gap=2.5,
         max_speed=55.0,
         speed_factor=1.0,
-        speed_dev=0.1,
+        speed_dev=0.0,
         impatience=0.0,
         car_follow_model="IDM",
     )
@@ -257,7 +250,7 @@ def create_env_factory(args, render=False, worker_idx=0):
             "sort_vehicles": False,
         },
         horizon=180,
-        warmup_steps=5,
+        warmup_steps=50,
         sims_per_step=1,
         evaluate=False,
         clip_actions=True,
@@ -271,7 +264,7 @@ def create_env_factory(args, render=False, worker_idx=0):
         sim_step=0.25,
         lateral_resolution=None,
         no_step_log=True,
-        render=render,
+        render=False,
         save_render=False,
         sight_radius=25,
         show_radius=False,
@@ -287,7 +280,11 @@ def create_env_factory(args, render=False, worker_idx=0):
         use_ballistic=False,
     )
 
+    worker_seed = int(args.seed) + int(worker_idx) * 10000
+
     def _make():
+        random.seed(worker_seed)
+        np.random.seed(worker_seed % (2 ** 32))
         net = AsymmetricRandomNetwork(
             name="AlphaEnv-Train",
             vehicles=deepcopy(vehicles),
@@ -300,10 +297,10 @@ def create_env_factory(args, render=False, worker_idx=0):
             sim_params=deepcopy(sim_params),
             network=net,
             simulator="traci",
+            seed=worker_seed,
             goal_reward=args.goal_reward,
             fail_penalty=args.collision_penalty,
-            waiting_penalty=args.waiting_penalty,
-            gap_penalty_weight=args.gap_penalty_weight,
+            progress_reward=args.progress_reward,
         )
         return Monitor(env)
 
@@ -323,7 +320,7 @@ def train_run(cfg):
     checkpoint_root = cfg.checkpoint_dir or os.path.join(
         root_dir, "checkpoints", "baseline", run_name
     )
-    tensorboard_dir = os.path.join(
+    tensorboard_dir = cfg.tensorboard_dir or os.path.join(
         root_dir, "tensorboard_logs", "baseline", run_name
     )
     os.makedirs(checkpoint_root, exist_ok=True)
@@ -365,8 +362,9 @@ def train_run(cfg):
         features_extractor_class=AttentionFeatureExtractor,
         features_extractor_kwargs=dict(
             features_dim=256,
-            ego_features=4,
-            neighbor_features=5,
+            ego_features=7,
+            leader_features=5,
+            neighbor_features=6,
             max_neighbors=5,
             embed_dim=64,
             num_heads=4,

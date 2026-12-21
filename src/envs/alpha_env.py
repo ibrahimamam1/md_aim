@@ -3,15 +3,20 @@ alpha_env.py
 ------------
 Single-agent intersection environment for the baseline.
 
-Observation (34 values):
-  [d_goal, ego_speed, ego_sin, ego_cos]
-  + 5 neighbor slots, each [ego_dist_to_cp, other_dist_to_cp, other_speed,
-    other_sin, other_cos]
-  + 5 attention mask values.
+Observation (47 values, normalized):
+  Ego (7): [x, y, d_goal, speed, left, right, straight]
+  Leader (5): [gap, speed, left, right, straight]
+  + 5 cross-traffic neighbor slots, each 6 values:
+    [rel_x, rel_y, other_speed, left, right, straight]
+  + 5 attention mask values (1 = real neighbor, 0 = padding).
+
+One-hot intention order: [left, right, straight].
+Leader gap: ego front bumper to leader rear bumper [m].
+Leader padding: [1.0, 0.0, 0.0, 0.0, 0.0].
 
 Reward:
-  Dense: progress delta + waiting penalty + gap_penalty_weight * gap penalty
-  Terminal: +goal_reward on success, fail_penalty on collision.
+  Dense: +progress_reward (0.001) on each step with forward progress.
+  Terminal: +goal_reward (+1) on success, fail_penalty (-1) on collision.
 """
 
 import os
@@ -25,6 +30,20 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 # "No conflicting neighbor" sentinel for the raw-seconds safety gap (|d_eta|).
 from base_env_single import Env_N, D_ETA_SAFE_SENTINEL
 
+# Normalization maxima for the observation space.
+# Positions: network x, y span [-100, 100] m (incoming edges start at +-100).
+MAX_COORD = 100.0
+# Relative neighbor position per axis: other - ego spans [-200, 200] m.
+MAX_REL_COORD = 200.0
+# Longest route: 88 m incoming + 24 m straight junction + 10 m outgoing = 122 m.
+MAX_ROUTE_LENGTH = 122.0
+# Actual speed cap in the environment: lane speed limit 13.89 m/s.
+# vType max_speed=55 is not reached because the speed mode considers lane
+# limits and speed_dev is 0.0. Verified for ego (RL) and NonRL vehicles.
+MAX_SPEED = 13.89
+# Same-path distance tolerance for leader selection [m].
+SAME_PATH_TOLERANCE = 2.0
+
 
 class AlphaEnv(Env_N):
     """Single-agent intersection environment."""
@@ -36,86 +55,53 @@ class AlphaEnv(Env_N):
         network,
         simulator="traci",
         # Reward parameters
-        goal_reward=20.0,
-        fail_penalty=-15.0,
-        waiting_penalty=-0.01,
-        waiting_speed_threshold=2.0,
-        gap_penalty_weight=0.25,
-        d_eta_reward_window=2.0,
-        d_eta_reward_decay=0.5,
-        d_eta_reward_gain=1.0,
-        # Telemetry conflict thresholds
-        ttc_threshold=3.0,
+        goal_reward=1.0,
+        fail_penalty=-1.0,
+        progress_reward=0.001,
+        # Telemetry conflict threshold
         d_eta_threshold=0.2,
-        danger_distance=20.0,
-        # Perception override
-        perception_radius_override=None,
         seed=None,
     ):
-        self.prev_pos = dict()
-        self.absolute_position = dict()
         self.max_neighbours = 5
-        self.perception_radius = (
-            float(perception_radius_override)
-            if perception_radius_override is not None
-            else 100.0
-        )
+        self.perception_radius = 100.0  # legacy telemetry default only
 
-        # Ego-centric observation: [d_goal, v, sin theta, cos theta]
-        self.ego_obs_features = 4
-        # Per-neighbor: [ego_d_to_cp, other_d_to_cp, v, other_sin, other_cos]
-        self.neighbour_obs_features = 5
+        # Ego: [x, y, d_goal, speed, left, right, straight]
+        self.ego_obs_features = 7
+        # Leader: [gap, speed, left, right, straight]
+        self.leader_obs_features = 5
+        # Neighbor: [rel_x, rel_y, speed, left, right, straight]
+        self.neighbour_obs_features = 6
         self.routes = dict()
-        self.last_progress = 0.0
+        self.intentions = dict()
+        self.last_leader_info = None
 
         super().__init__(env_params, sim_params, network, simulator=simulator, seed=seed)
-
-        # Static conflict map for selecting relevant neighbors
-        self.conflict_map = self._build_conflict_map()
 
         # Action space: normalized acceleration in [-1, 1]
         self.action_space = Box(low=-1.0, high=1.0, shape=(1,), dtype=np.float32)
 
-        # Observation space: 4 ego + 5 neighbor slots * 5 features + 5 mask = 34
+        # Observation space:
+        # 7 ego + 5 leader + 5 neighbor slots * 6 features + 5 mask = 47
         total_obs_len = (
             self.ego_obs_features
+            + self.leader_obs_features
             + (self.neighbour_obs_features * self.max_neighbours)
             + self.max_neighbours
         )
         self.observation_space = Box(
-            low=-1e3, high=1e3, shape=(total_obs_len,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(total_obs_len,), dtype=np.float32
         )
 
-        self.last_action = 0.0
         self.last_obs = np.zeros(self.observation_space.shape[0], dtype=np.float32)
         self.last_neighbors_info = []
 
         # Dense scalar reward parameters
         self.goal_reward = float(goal_reward)
         self.fail_penalty = float(fail_penalty)
-        self.waiting_penalty = float(waiting_penalty)
-        self.waiting_speed_threshold = float(waiting_speed_threshold)
-        self.gap_penalty_weight = float(gap_penalty_weight)
+        self.progress_reward = float(progress_reward)
 
-        # Raw-unit safety shaping:
-        # r_gap per neighbor = -gain * exp(-|d_eta| / decay) when |d_eta| < window.
-        self.d_eta_reward_window = float(d_eta_reward_window)
-        self.d_eta_reward_decay = float(d_eta_reward_decay)
-        self.d_eta_reward_gain = float(d_eta_reward_gain)
-
-        # Telemetry conflict thresholds
-        self.ttc_threshold = float(ttc_threshold)
+        # Telemetry conflict threshold
         self.d_eta_threshold = float(d_eta_threshold)
-        self.danger_distance = float(danger_distance)
-
-        self.last_conflict_info = {
-            "is_conflict": False,
-            "min_ttc": float("inf"),
-            "min_d_eta": D_ETA_SAFE_SENTINEL,
-            "min_gap": float("inf"),
-            "conflict_risk": 0.0,
-            "conflicting_neighbors_count": 0,
-        }
 
         self._init_episode_telemetry()
 
@@ -123,35 +109,21 @@ class AlphaEnv(Env_N):
         """Initializes or resets episode telemetry."""
         self.episode_telemetry = {
             # Safety metrics
-            "collision": False,
             "near_collision_count": 0,
             "min_ttc": float("inf"),
             "min_safe_gap": D_ETA_SAFE_SENTINEL,
-            "min_distance_gap": float("inf"),
             "emergency_braking_count": 0,
-            "unsafe_interactions_count": 0,
-            "conflict_steps_count": 0,
-            "total_steps": 0,
             # Efficiency metrics
-            "traversal_time": 0.0,
             "waiting_time": 0.0,
-            "average_speed": 0.0,
             "stops_count": 0,
-            "goal_reached": False,
-            "cumulative_progress": 0.0,
             # Comfort metrics
             "accelerations": [],
             "jerks": [],
             "speeds": [],
             "max_deceleration": 0.0,
-            "accel_variance": 0.0,
-            "mean_abs_jerk": 0.0,
-            "jerk_variance": 0.0,
             # Reward diagnostics
             "reward_progress": 0.0,
             "reward_goal": 0.0,
-            "reward_time": 0.0,
-            "reward_gap": 0.0,
             "reward_collision": 0.0,
             "reward_total": 0.0,
         }
@@ -159,21 +131,14 @@ class AlphaEnv(Env_N):
 
     def reset(self, *, seed=None, options=None):
         self._init_episode_telemetry()
-        self.last_conflict_info = {
-            "is_conflict": False,
-            "min_ttc": float("inf"),
-            "min_d_eta": D_ETA_SAFE_SENTINEL,
-            "min_gap": float("inf"),
-            "conflict_risk": 0.0,
-            "conflicting_neighbors_count": 0,
-        }
-        obs, info = super().reset(seed=seed, options=options)
-        self.total_route_length = self._compute_route_length(self.agent_id)
-        self.prev_progress = 0.0
-        self.last_progress = 0.0
+        self.total_route_length = None
         self.last_valid_distance = 0.0
+        self.prev_distance = 0.0
         self._last_step_cache = None
-        info["conflict_info"] = dict(self.last_conflict_info)
+        self.routes = {}
+        self.intentions = {}
+        self.last_leader_info = None
+        obs, info = super().reset(seed=seed, options=options)
         return obs, info
 
     def _compute_route_length(self, agent_id):
@@ -226,9 +191,119 @@ class AlphaEnv(Env_N):
         for veh_id in list(self.routes.keys()):
             if veh_id not in active_set:
                 del self.routes[veh_id]
+        for veh_id in list(self.intentions.keys()):
+            if veh_id not in active_set:
+                del self.intentions[veh_id]
+
+    def _intention_one_hot(self, veh_id):
+        """Returns one-hot [left, right, straight] for a vehicle's route."""
+        cached = self.intentions.get(veh_id)
+        if cached is not None:
+            return cached
+
+        route = self.routes.get(veh_id)
+        if not route:
+            route = self.k.vehicle.get_route(veh_id) or ()
+        macro = [edge for edge in route if not str(edge).startswith(":")]
+
+        direction = None
+        if len(macro) >= 2:
+            direction = self.connection_dirs.get((macro[0], macro[1]))
+            if direction is None:
+                direction = self.connection_dirs.get((macro[0], macro[-1]))
+
+        if direction == "l":
+            one_hot = [1.0, 0.0, 0.0]
+        elif direction == "r":
+            one_hot = [0.0, 1.0, 0.0]
+        else:
+            one_hot = [0.0, 0.0, 1.0]
+
+        self.intentions[veh_id] = one_hot
+        return one_hot
+
+    def _get_remaining_edges(self, ego_id):
+        """Returns the edges of the ego's remaining path, in order."""
+        route = self.routes.get(ego_id)
+        if not route:
+            route = self.k.vehicle.get_route(ego_id) or ()
+        macro = [edge for edge in route if not str(edge).startswith(":")]
+        current_edge = self.k.vehicle.get_edge(ego_id)
+
+        if current_edge.startswith(":"):
+            remaining = [current_edge]
+            if macro and macro[-1] not in remaining:
+                remaining.append(macro[-1])
+            return remaining
+
+        remaining = [current_edge]
+        if current_edge in macro:
+            idx = macro.index(current_edge)
+            if idx + 1 < len(macro):
+                next_edge = macro[idx + 1]
+                internal = self.internal_connections.get(
+                    (current_edge, next_edge)
+                )
+                if internal:
+                    remaining.append(internal)
+                remaining.append(next_edge)
+        else:
+            for edge in macro:
+                if edge != current_edge and edge not in remaining:
+                    remaining.append(edge)
+        return remaining
+
+    def _select_leader(self, ego_id, ego_line, ego_proj, ego_remaining_edges):
+        """Finds the closest same-path vehicle ahead of the ego."""
+        best = None
+        for other_id in self.k.vehicle.get_ids():
+            if other_id == ego_id:
+                continue
+
+            other_edge = self.k.vehicle.get_edge(other_id)
+            if other_edge not in ego_remaining_edges:
+                continue
+
+            other_pos = self.k.vehicle.get_2d_position(other_id)
+            if (
+                other_pos is None
+                or other_pos == -1001
+                or other_pos == (-1001.0, -1001.0)
+            ):
+                continue
+
+            other_point = Point(other_pos[0], other_pos[1])
+            if ego_line.distance(other_point) > SAME_PATH_TOLERANCE:
+                continue
+
+            other_proj = ego_line.project(other_point)
+            if other_proj <= ego_proj:
+                continue
+
+            other_length = self.k.vehicle.get_length(other_id)
+            gap = max(
+                0.0, other_proj - ego_proj - float(other_length or 0.0)
+            )
+            if best is None or gap < best["gap"]:
+                best = {
+                    "veh_id": other_id,
+                    "gap": gap,
+                    "speed": max(
+                        self.k.vehicle.get_speed(other_id) or 0.0, 0.0
+                    ),
+                    "intention": self._intention_one_hot(other_id),
+                }
+        return best
+
+    @staticmethod
+    def _normalize(value, maximum, low, high):
+        """Divides by maximum and clips to the observation range."""
+        if maximum <= 0:
+            return 0.0
+        return float(np.clip(float(value) / float(maximum), low, high))
 
     def get_state(self):
-        """Constructs the 34-dim attention observation vector."""
+        """Constructs the 47-dim attention observation vector."""
         self._update_routes()
         rl_ids = self.k.vehicle.get_rl_ids()
         if self.agent_id not in rl_ids:
@@ -253,152 +328,128 @@ class AlphaEnv(Env_N):
             self.last_valid_distance = ego_dis
 
         dis_to_goal = max(0.0, total_route_length - ego_dis)
-
         ego_speed = max(self.k.vehicle.get_speed(ego_id) or 0.0, 0.0)
-
-        ego_heading = self.k.vehicle.get_heading(ego_id)
-        ego_angle_rad = np.radians((-ego_heading) + 90)
-        ego_cos = np.cos(ego_angle_rad)
-        ego_sin = np.sin(ego_angle_rad)
-
-        # Raw continuous features: goal distance [m], speed [m/s], sin/cos [-1, 1]
-        obs_vector = [dis_to_goal, ego_speed, ego_sin, ego_cos]
-
-        # 2. Neighbor states
-        neighbors_info = []
-        all_ids = self.k.vehicle.get_ids()
 
         pos_ret = self.k.vehicle.get_2d_position(ego_id)
         if pos_ret is None or pos_ret == -1001 or pos_ret == (-1001.0, -1001.0):
             return self.last_obs, []
 
         ego_x, ego_y = pos_ret
+        ego_intention = self._intention_one_hot(ego_id)
 
-        for other_id in all_ids:
+        # Normalized ego state: [x, y, d_goal, speed, left, right, straight]
+        obs_vector = [
+            self._normalize(ego_x, MAX_COORD, -1.0, 1.0),
+            self._normalize(ego_y, MAX_COORD, -1.0, 1.0),
+            self._normalize(dis_to_goal, MAX_ROUTE_LENGTH, 0.0, 1.0),
+            self._normalize(ego_speed, MAX_SPEED, 0.0, 1.0),
+        ]
+        obs_vector.extend(ego_intention)
+
+        # 2. Ego future path and leader
+        ego_line, ego_pos_on_edge = self._get_vehicle_polyline(ego_id)
+        ego_point = Point(ego_x, ego_y)
+        ego_proj = ego_line.project(ego_point)
+        ego_remaining_edges = self._get_remaining_edges(ego_id)
+
+        leader = self._select_leader(
+            ego_id, ego_line, ego_proj, ego_remaining_edges
+        )
+        self.last_leader_info = leader
+        if leader is None:
+            # No leader: max gap, zero speed, zero one-hot.
+            obs_vector.extend([1.0, 0.0, 0.0, 0.0, 0.0])
+        else:
+            obs_vector.append(
+                self._normalize(leader["gap"], MAX_ROUTE_LENGTH, 0.0, 1.0)
+            )
+            obs_vector.append(
+                self._normalize(leader["speed"], MAX_SPEED, 0.0, 1.0)
+            )
+            obs_vector.extend(leader["intention"])
+
+        # 3. Cross-traffic neighbors whose paths intersect the ego path
+        neighbors_info = []
+        for other_id in self.k.vehicle.get_ids():
             if other_id == ego_id:
                 continue
 
-            other_pos = self.k.vehicle.get_2d_position(other_id)
-            if other_pos is None or other_pos == -1001:
+            other_edge = self.k.vehicle.get_edge(other_id)
+            # Same-lane / same-path traffic belongs to the leader slot only.
+            if other_edge in ego_remaining_edges:
                 continue
 
-            other_x, other_y = other_pos
-            distance = np.sqrt((other_x - ego_x) ** 2 + (other_y - ego_y) ** 2)
-
-            if not (
-                self._is_conflicting(ego_id, other_id)
-                and distance <= self.perception_radius
+            other_pos = self.k.vehicle.get_2d_position(other_id)
+            if (
+                other_pos is None
+                or other_pos == -1001
+                or other_pos == (-1001.0, -1001.0)
             ):
                 continue
+            other_x, other_y = other_pos
+            distance = np.sqrt(
+                (other_x - ego_x) ** 2 + (other_y - ego_y) ** 2
+            )
 
-            other_speed = max(self.k.vehicle.get_speed(other_id) or 0.0, 0.0)
-
-            other_heading = self.k.vehicle.get_heading(other_id)
-            other_angle_rad = np.radians((-other_heading) + 90)
-            other_sin = np.sin(other_angle_rad)
-            other_cos = np.cos(other_angle_rad)
-
-            edge = self.k.vehicle.get_edge(other_id)
-
-            ego_line, ego_pos_on_edge = self._get_vehicle_polyline(ego_id)
-            other_line, other_pos_on_edge = self._get_vehicle_polyline(other_id)
-
+            other_line, other_pos_on_edge = self._get_vehicle_polyline(
+                other_id
+            )
             intersection = ego_line.intersection(other_line)
             if intersection.is_empty:
                 continue
 
             ego_dist_to_cp = 0.0
             other_dist_to_cp = 0.0
-            ego_point = Point(ego_x, ego_y)
-            other_point = Point(other_x, other_y)
             geom_type = intersection.geom_type
 
             if geom_type in ["Point", "MultiPoint"]:
                 if geom_type == "MultiPoint":
-                    ego_proj = min([ego_line.project(p) for p in intersection.geoms])
-                    other_proj = min(
+                    ego_proj_cp = min(
+                        [ego_line.project(p) for p in intersection.geoms]
+                    )
+                    other_proj_cp = min(
                         [other_line.project(p) for p in intersection.geoms]
                     )
                 else:
-                    ego_proj = ego_line.project(intersection)
-                    other_proj = other_line.project(intersection)
+                    ego_proj_cp = ego_line.project(intersection)
+                    other_proj_cp = other_line.project(intersection)
+                ego_dist_to_cp = max(0.0, ego_proj_cp - ego_pos_on_edge)
+                other_dist_to_cp = max(0.0, other_proj_cp - other_pos_on_edge)
+            else:
+                # LineString / MultiLineString / GeometryCollection (merge).
+                candidates = []
+                if hasattr(intersection, "geoms"):
+                    for geom in intersection.geoms:
+                        if hasattr(geom, "coords") and len(geom.coords) > 0:
+                            candidates.append(Point(geom.coords[0]))
+                        elif hasattr(geom, "geoms"):
+                            for sub_geom in geom.geoms:
+                                if (
+                                    hasattr(sub_geom, "coords")
+                                    and len(sub_geom.coords) > 0
+                                ):
+                                    candidates.append(Point(sub_geom.coords[0]))
+                elif (
+                    hasattr(intersection, "coords")
+                    and len(intersection.coords) > 0
+                ):
+                    candidates.append(Point(intersection.coords[0]))
+                if not candidates:
+                    continue
+                overlap_start = min(
+                    candidates, key=lambda p: ego_line.project(p)
+                )
+                ego_dist_to_cp = max(
+                    0.0, ego_line.project(overlap_start) - ego_pos_on_edge
+                )
+                other_dist_to_cp = max(
+                    0.0, other_line.project(overlap_start) - other_pos_on_edge
+                )
 
-                ego_dist_to_cp = max(0.0, ego_proj - ego_pos_on_edge)
-                other_dist_to_cp = max(0.0, other_proj - other_pos_on_edge)
-
-            elif geom_type in [
-                "LineString",
-                "MultiLineString",
-                "GeometryCollection",
-            ]:
-                is_car_following = False
-                SAME_PATH_TOLERANCE = 2.0
-
-                if ego_line.distance(other_point) < SAME_PATH_TOLERANCE:
-                    other_proj = ego_line.project(other_point)
-                    if other_proj >= ego_pos_on_edge:
-                        leader_len = getattr(
-                            self.k.vehicle, "get_length", lambda _id: 5.0
-                        )(other_id)
-                        ego_dist_to_cp = max(
-                            0.0, other_proj - ego_pos_on_edge - leader_len
-                        )
-                        other_dist_to_cp = 0.0
-                    else:
-                        ego_len = getattr(
-                            self.k.vehicle, "get_length", lambda _id: 5.0
-                        )(ego_id)
-                        other_dist_to_cp = max(
-                            0.0, ego_pos_on_edge - other_proj - ego_len
-                        )
-                        ego_dist_to_cp = 0.0
-                    is_car_following = True
-
-                elif other_line.distance(ego_point) < SAME_PATH_TOLERANCE:
-                    ego_proj = other_line.project(ego_point)
-                    if ego_proj >= other_pos_on_edge:
-                        ego_len = getattr(
-                            self.k.vehicle, "get_length", lambda _id: 5.0
-                        )(ego_id)
-                        other_dist_to_cp = max(
-                            0.0, ego_proj - other_pos_on_edge - ego_len
-                        )
-                        ego_dist_to_cp = 0.0
-                    else:
-                        leader_len = getattr(
-                            self.k.vehicle, "get_length", lambda _id: 5.0
-                        )(other_id)
-                        ego_dist_to_cp = max(
-                            0.0, other_pos_on_edge - ego_proj - leader_len
-                        )
-                        other_dist_to_cp = 0.0
-                    is_car_following = True
-
-                if not is_car_following:
-                    if hasattr(intersection, "geoms"):
-                        candidates = []
-                        for geom in intersection.geoms:
-                            if hasattr(geom, "coords") and len(geom.coords) > 0:
-                                candidates.append(Point(geom.coords[0]))
-                            elif hasattr(geom, "geoms"):
-                                for g in geom.geoms:
-                                    if hasattr(g, "coords") and len(g.coords) > 0:
-                                        candidates.append(Point(g.coords[0]))
-                        if candidates:
-                            overlap_start = min(
-                                candidates, key=lambda p: ego_line.project(p)
-                            )
-                        else:
-                            overlap_start = Point(intersection.coords[0])
-                    else:
-                        overlap_start = Point(intersection.coords[0])
-
-                    ego_dist_to_cp = max(
-                        0.0, ego_line.project(overlap_start) - ego_pos_on_edge
-                    )
-                    other_dist_to_cp = max(
-                        0.0, other_line.project(overlap_start) - other_pos_on_edge
-                    )
+            other_speed = max(
+                self.k.vehicle.get_speed(other_id) or 0.0, 0.0
+            )
+            other_intention = self._intention_one_hot(other_id)
 
             # Arrival-time gap in seconds: d_eta = ego ETA - other ETA.
             ego_eta = ego_dist_to_cp / max(ego_speed, 0.5)
@@ -408,45 +459,40 @@ class AlphaEnv(Env_N):
             neighbors_info.append(
                 {
                     "veh_id": other_id,
+                    "rel_x": other_x - ego_x,
+                    "rel_y": other_y - ego_y,
                     "ego_dist_to_cp": ego_dist_to_cp,
                     "other_dist_to_cp": other_dist_to_cp,
                     "other_speed": other_speed,
-                    "other_sin": other_sin,
-                    "other_cos": other_cos,
+                    "intention": other_intention,
                     "d_eta": delta_eta,
-                    "edge": edge,
                     "distance": distance,
                 }
             )
 
-        # Sort by distance and take top k
+        # Sort by distance and take the five closest cross-traffic vehicles.
         neighbors_info.sort(key=lambda n: n["distance"])
         neighbors_info = neighbors_info[: self.max_neighbours]
 
         for neighbor in neighbors_info:
-            obs_vector.extend(
-                [
-                    neighbor["ego_dist_to_cp"],
-                    neighbor["other_dist_to_cp"],
-                    neighbor["other_speed"],
-                    neighbor["other_sin"],
-                    neighbor["other_cos"],
-                ]
+            obs_vector.append(
+                self._normalize(neighbor["rel_x"], MAX_REL_COORD, -1.0, 1.0)
             )
+            obs_vector.append(
+                self._normalize(neighbor["rel_y"], MAX_REL_COORD, -1.0, 1.0)
+            )
+            obs_vector.append(
+                self._normalize(
+                    neighbor["other_speed"], MAX_SPEED, 0.0, 1.0
+                )
+            )
+            obs_vector.extend(neighbor["intention"])
 
-        # Padding missing neighbors: far away and stationary in raw units.
+        # Padding for missing neighbors: zero values, mask marks padding.
         num_actual = len(neighbors_info)
         if num_actual < self.max_neighbours:
             for _ in range(self.max_neighbours - num_actual):
-                obs_vector.extend(
-                    [
-                        self.perception_radius,
-                        self.perception_radius,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ]
-                )
+                obs_vector.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
         # Attention mask: 1.0 for a real neighbor, 0.0 for padding.
         neighbor_mask = [1.0] * num_actual + [0.0] * (
@@ -456,71 +502,6 @@ class AlphaEnv(Env_N):
 
         obs_array = np.array(obs_vector, dtype=np.float32)
         return obs_array, neighbors_info
-
-    def _is_conflicting(self, veh1, veh2):
-        edge1 = self.k.vehicle.get_edge(veh1)
-        edge2 = self.k.vehicle.get_edge(veh2)
-
-        if edge1 == edge2:
-            pos1 = self.k.vehicle.get_position(veh1)
-            pos2 = self.k.vehicle.get_position(veh2)
-            if pos1 == -1001 or pos2 == -1001:
-                return True
-            return pos2 > pos1
-
-        if edge1.startswith("E#X"):
-            return False
-
-        route1 = self.routes.get(veh1, [])
-        route2 = self.routes.get(veh2, [])
-        if not route1 or not route2:
-            return False
-
-        if edge2.startswith("E#X") and edge2 not in route1:
-            return False
-
-        pattern_1 = (route1[0], route1[-1])
-        pattern_2 = (route2[0], route2[-1])
-        conflicting_patterns = self.conflict_map.get(pattern_1, [])
-        return pattern_2 in conflicting_patterns
-
-    def _build_conflict_map(self):
-        N_in, N_out = "E#T-X", "E#X-T"
-        S_in, S_out = "E#D-X", "E#X-D"
-        E_in, E_out = "E#R-X", "E#X-R"
-        W_in, W_out = "E#L-X", "E#X-L"
-
-        NS = (N_in, S_out)
-        SN = (S_in, N_out)
-        EW = (E_in, W_out)
-        WE = (W_in, E_out)
-
-        NE = (N_in, E_out)
-        SW = (S_in, W_out)
-        WN = (W_in, N_out)
-        ES = (E_in, S_out)
-
-        NW = (N_in, W_out)
-        SE = (S_in, E_out)
-        EN = (E_in, N_out)
-        WS = (W_in, S_out)
-
-        mapping = {}
-        mapping[NS] = [WE, EW, SW, WN, ES, WS, NS]
-        mapping[SN] = [WE, EW, NE, WN, ES, EN, SN]
-        mapping[EW] = [NS, SN, WN, NE, SW, NW, EW]
-        mapping[WE] = [NS, NE, ES, SN, SW, SE, WE]
-
-        mapping[NE] = [SN, WE, EW, WN, ES, SE, NE]
-        mapping[SW] = [NS, WE, EW, WN, ES, NW, SW]
-        mapping[WN] = [EW, EN, SN, SW, NS, NE, WN]
-        mapping[ES] = [WE, NS, SN, NE, SW, EN, ES]
-
-        mapping[NW] = [EW, SW, NW]
-        mapping[SE] = [WE, NE, SE]
-        mapping[EN] = [SN, WN, EN]
-        mapping[WS] = [NS, ES, WS]
-        return mapping
 
     def _apply_rl_actions(self, rl_action):
         max_accel = self.env_params.additional_params["max_accel"]
@@ -537,6 +518,7 @@ class AlphaEnv(Env_N):
 
         if np.isnan(action_val) or np.isinf(action_val):
             action_val = 0.0
+        action_val = float(np.clip(action_val, -1.0, 1.0))
 
         if action_val >= 0:
             real_action = action_val * max_accel
@@ -549,125 +531,56 @@ class AlphaEnv(Env_N):
     def additional_command(self):
         for veh_id in self.k.vehicle.get_human_ids():
             self.k.vehicle.set_observed(veh_id)
-        for veh_id in self.k.vehicle.get_ids():
-            this_pos = self.k.vehicle.get_x_by_id(veh_id)
-            if this_pos == -1001:
-                self.absolute_position[veh_id] = -1001
-            else:
-                change = this_pos - self.prev_pos.get(veh_id, this_pos)
-                self.absolute_position[veh_id] = (
-                    self.absolute_position.get(veh_id, this_pos) + change
-                ) % self.k.network.length()
-                self.prev_pos[veh_id] = this_pos
-
-    def _get_abs_position(self, veh_id):
-        return self.absolute_position.get(veh_id, -1001)
 
     def compute_conflict_features(self, neighbors_info):
-        """Computes conflict and safety telemetry features."""
-        if not neighbors_info:
-            return {
-                "is_conflict": False,
-                "min_ttc": float("inf"),
-                "min_d_eta": D_ETA_SAFE_SENTINEL,
-                "min_gap": float("inf"),
-                "conflict_risk": 0.0,
-                "conflicting_neighbors_count": 0,
-            }
-
+        """Computes minimum TTC and arrival-time gap telemetry."""
         min_d_eta = D_ETA_SAFE_SENTINEL
         min_ttc = float("inf")
-        min_gap = float("inf")
-        conflicting_count = 0
+        if neighbors_info:
+            ego_speed = 0.0
+            if self.agent_id in self.k.vehicle.get_ids():
+                ego_speed = max(self.k.vehicle.get_speed(self.agent_id) or 0.0, 0.0)
 
-        ego_speed = 0.0
-        if self.agent_id in self.k.vehicle.get_ids():
-            ego_speed = max(self.k.vehicle.get_speed(self.agent_id) or 0.0, 0.0)
+            for n in neighbors_info:
+                d_eta = abs(float(n.get("d_eta", D_ETA_SAFE_SENTINEL)))
+                dist = float(n.get("distance", self.perception_radius))
+                ego_dist_cp = float(n.get("ego_dist_to_cp", self.perception_radius))
+                other_dist_cp = float(n.get("other_dist_to_cp", self.perception_radius))
+                other_speed = float(n.get("other_speed", 0.0))
 
-        for n in neighbors_info:
-            d_eta = abs(float(n.get("d_eta", D_ETA_SAFE_SENTINEL)))
-            dist = float(n.get("distance", self.perception_radius))
-            ego_dist_cp = float(n.get("ego_dist_to_cp", self.perception_radius))
-            other_dist_cp = float(n.get("other_dist_to_cp", self.perception_radius))
-            other_speed = float(n.get("other_speed", 0.0))
+                ego_time_to_cp = ego_dist_cp / max(ego_speed, 0.5)
+                other_time_to_cp = other_dist_cp / max(other_speed, 0.5)
 
-            ego_time_to_cp = ego_dist_cp / max(ego_speed, 0.5)
-            other_time_to_cp = other_dist_cp / max(other_speed, 0.5)
+                if abs(ego_time_to_cp - other_time_to_cp) < 2.0:
+                    ttc_est = min(ego_time_to_cp, other_time_to_cp)
+                else:
+                    ttc_est = (
+                        dist / max(ego_speed - other_speed, 0.5)
+                        if ego_speed > other_speed
+                        else float("inf")
+                    )
 
-            if abs(ego_time_to_cp - other_time_to_cp) < 2.0:
-                ttc_est = min(ego_time_to_cp, other_time_to_cp)
-            else:
-                ttc_est = (
-                    dist / max(ego_speed - other_speed, 0.5)
-                    if ego_speed > other_speed
-                    else float("inf")
-                )
-
-            if ttc_est > 0:
-                min_ttc = min(min_ttc, ttc_est)
-            min_d_eta = min(min_d_eta, d_eta)
-            min_gap = min(min_gap, dist)
-
-            if ttc_est < self.ttc_threshold or dist < self.danger_distance:
-                conflicting_count += 1
-
-        is_conflict = (
-            min_ttc < self.ttc_threshold or min_gap < self.danger_distance
-        )
-
-        ttc_risk = (
-            float(max(0.0, 1.0 - (min_ttc / self.ttc_threshold)))
-            if min_ttc < self.ttc_threshold
-            else 0.0
-        )
-        gap_risk = (
-            float(max(0.0, 1.0 - (min_gap / self.danger_distance)))
-            if min_gap < self.danger_distance
-            else 0.0
-        )
-        conflict_risk = float(np.clip(max(ttc_risk, gap_risk), 0.0, 1.0))
+                if ttc_est > 0:
+                    min_ttc = min(min_ttc, ttc_est)
+                min_d_eta = min(min_d_eta, d_eta)
 
         return {
-            "is_conflict": bool(is_conflict),
             "min_ttc": float(min_ttc),
             "min_d_eta": float(min_d_eta),
-            "min_gap": float(min_gap),
-            "conflict_risk": float(conflict_risk),
-            "conflicting_neighbors_count": int(conflicting_count),
         }
 
-    def compute_reward_components(
-        self,
-        agent_id,
-        fail,
-        goal_reached,
-        neighbors_info,
-        current_action=None,
-        conflict_info=None,
-    ):
-        """Computes reward components. Scalar assembly happens in compute_reward."""
-        r_prog = 0.0
-        r_goal = 0.0
-        r_time = 0.0
-        r_gap = 0.0
-        r_col = 0.0
-        progress_delta = 0.0
-
+    def compute_reward_components(self, agent_id, fail, goal_reached):
+        """Returns (r_prog, r_goal, r_collision)."""
         if fail:
-            r_col = float(self.fail_penalty)
-            return 0.0, r_prog, r_goal, r_time, r_gap, r_col, progress_delta
+            return 0.0, 0.0, float(self.fail_penalty)
 
         if goal_reached:
-            prev_p = getattr(self, "prev_progress", 0.0)
-            progress_delta = max(0.0, 1.0 - prev_p)
-            self.prev_progress = 1.0
-            r_goal = float(self.goal_reward)
-            return r_goal, r_prog, r_goal, r_time, r_gap, r_col, progress_delta
+            return 0.0, float(self.goal_reward), 0.0
 
         if agent_id not in self.k.vehicle.get_ids():
-            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
-        # Progress reward: change in normalized route progress.
+        # Progress reward: fixed bonus when distance advanced since last step.
         ego_dis = self.k.vehicle.get_distance(agent_id)
         if ego_dis is None or ego_dis == -1001:
             ego_dis = getattr(self, "last_valid_distance", 0.0)
@@ -676,86 +589,26 @@ class AlphaEnv(Env_N):
         else:
             self.last_valid_distance = ego_dis
 
-        route = self.k.vehicle.get_route(agent_id)
-        if not route:
-            route = self.routes.get(agent_id, [])
-
-        if route:
-            total_route_length = max(
-                sum(self.k.network.edge_length(e) for e in route), 1e-4
-            )
-        else:
-            total_route_length = 100.0
-
-        progress_norm = float(np.clip(ego_dis / total_route_length, 0.0, 1.0))
-
-        if not hasattr(self, "last_progress") or self.last_progress is None:
-            self.last_progress = progress_norm
-
-        progress_delta = progress_norm - self.last_progress
-        self.last_progress = progress_norm
-        self.prev_progress = progress_norm
+        r_prog = 0.0
+        prev_dis = getattr(self, "prev_distance", 0.0)
+        if ego_dis > prev_dis:
+            r_prog = float(self.progress_reward)
         self.prev_distance = ego_dis
-        r_prog = float(progress_delta)
+        return r_prog, 0.0, 0.0
 
-        # Safety penalty: exponential spike as |d_eta| approaches 0.
-        safety_penalty = 0.0
-        for n in neighbors_info:
-            abs_d_eta = abs(float(n.get("d_eta", D_ETA_SAFE_SENTINEL)))
-            if abs_d_eta < self.d_eta_reward_window:
-                safety_penalty += -self.d_eta_reward_gain * float(
-                    np.exp(-abs_d_eta / self.d_eta_reward_decay)
-                )
-        r_gap = float(safety_penalty)
-
-        # Waiting penalty: applied when ego speed is below threshold.
-        ego_speed = self.k.vehicle.get_speed(agent_id)
-        if ego_speed is None or ego_speed < 0:
-            ego_speed = 0.0
-        waiting_penalty = (
-            float(self.waiting_penalty)
-            if ego_speed < self.waiting_speed_threshold
-            else 0.0
-        )
-        r_time = float(waiting_penalty)
-
-        r_l = r_prog + r_time
-        return r_l, r_prog, r_goal, r_time, r_gap, r_col, progress_delta
-
-    def compute_reward(self, agent_id, fail, goal_reached, current_action=None):
+    def compute_reward(self, agent_id, fail, goal_reached):
         """Computes the scalar step reward."""
         neighbors_info = getattr(self, "last_neighbors_info", []) or []
         conflict_info = self.compute_conflict_features(neighbors_info)
-        self.last_conflict_info = conflict_info
 
-        (
-            r_l,
-            r_prog,
-            r_goal,
-            r_time,
-            r_gap,
-            r_col,
-            progress_delta,
-        ) = self.compute_reward_components(
-            agent_id,
-            fail=fail,
-            goal_reached=goal_reached,
-            neighbors_info=neighbors_info,
-            current_action=current_action,
-            conflict_info=conflict_info,
+        r_prog, r_goal, r_col = self.compute_reward_components(
+            agent_id, fail=fail, goal_reached=goal_reached
         )
-
-        scalar_reward = float(
-            r_l + self.gap_penalty_weight * r_gap + r_col
-        )
+        scalar_reward = float(r_prog + r_goal + r_col)
 
         self._last_step_cache = {
-            "r_l": r_l,
-            "progress_delta": progress_delta,
             "r_progress": r_prog,
             "r_goal": r_goal,
-            "r_time": r_time,
-            "r_gap": r_gap,
             "r_collision": r_col,
             "scalar_reward": scalar_reward,
             "conflict_info": conflict_info,
@@ -765,74 +618,24 @@ class AlphaEnv(Env_N):
         return scalar_reward
 
     def step(self, action):
-        obs, raw_scalar_reward, terminated, truncated, infos = super().step(action)
+        obs, _raw_scalar_reward, terminated, truncated, infos = super().step(action)
 
-        cache = getattr(self, "_last_step_cache", None)
-        if cache is not None:
-            r_l = cache["r_l"]
-            progress_delta = cache["progress_delta"]
-            r_prog = cache["r_progress"]
-            r_goal = cache["r_goal"]
-            r_time = cache["r_time"]
-            r_gap = cache["r_gap"]
-            r_col = cache["r_collision"]
-            scalar_reward = cache["scalar_reward"]
-            conflict_info = cache["conflict_info"]
-            crashed = cache["crashed"]
-            goal_reached = cache["goal_reached"]
-        else:
-            neighbors_info = getattr(self, "last_neighbors_info", []) or []
-            conflict_info = self.compute_conflict_features(neighbors_info)
-            self.last_conflict_info = conflict_info
-            crashed = bool(self.telemetry.get("agent_collision", False))
-            goal_reached = bool(self.telemetry.get("agent_success", False))
-            (
-                r_l,
-                r_prog,
-                r_goal,
-                r_time,
-                r_gap,
-                r_col,
-                progress_delta,
-            ) = self.compute_reward_components(
-                self.agent_id,
-                fail=crashed,
-                goal_reached=goal_reached,
-                neighbors_info=neighbors_info,
-                current_action=action,
-                conflict_info=conflict_info,
-            )
-            scalar_reward = float(
-                r_l + self.gap_penalty_weight * r_gap + r_col
-            )
+        cache = self._last_step_cache
+        r_prog = cache["r_progress"]
+        r_goal = cache["r_goal"]
+        r_col = cache["r_collision"]
+        scalar_reward = cache["scalar_reward"]
+        conflict_info = cache["conflict_info"]
+        crashed = cache["crashed"]
+        goal_reached = cache["goal_reached"]
 
         self._update_episode_telemetry(
-            action,
             scalar_reward,
             conflict_info,
-            crashed,
-            goal_reached,
-            progress_delta=progress_delta,
             r_prog=r_prog,
             r_goal=r_goal,
-            r_time=r_time,
-            r_gap=r_gap,
             r_col=r_col,
         )
-
-        infos["reward_dict"] = {
-            "progress_reward": float(r_prog),
-            "goal_reward": float(r_goal),
-            "time_penalty": float(r_time),
-            "waiting_penalty": float(r_time),
-            "gap_penalty": float(r_gap),
-            "safety_penalty": float(r_gap),
-            "collision_penalty": float(r_col),
-            "total_reward": float(scalar_reward),
-            "scalar_reward": float(scalar_reward),
-            "progress_delta": float(progress_delta),
-        }
-        infos["conflict_info"] = conflict_info
 
         if terminated or truncated:
             infos["episode_telemetry"] = self._compile_final_telemetry(
@@ -843,32 +646,16 @@ class AlphaEnv(Env_N):
 
     def _update_episode_telemetry(
         self,
-        action,
         scalar_reward,
         conflict_info,
-        crashed,
-        goal_reached,
-        progress_delta=0.0,
         r_prog=0.0,
         r_goal=0.0,
-        r_time=0.0,
-        r_gap=0.0,
         r_col=0.0,
     ):
-        self.episode_telemetry["total_steps"] += 1
         self.episode_telemetry["reward_progress"] += float(r_prog)
         self.episode_telemetry["reward_goal"] += float(r_goal)
-        self.episode_telemetry["reward_time"] += float(r_time)
-        self.episode_telemetry["reward_gap"] += float(r_gap)
         self.episode_telemetry["reward_collision"] += float(r_col)
         self.episode_telemetry["reward_total"] += float(scalar_reward)
-        self.episode_telemetry["cumulative_progress"] += float(progress_delta)
-
-        if conflict_info["is_conflict"]:
-            self.episode_telemetry["conflict_steps_count"] += 1
-            self.episode_telemetry["unsafe_interactions_count"] += conflict_info[
-                "conflicting_neighbors_count"
-            ]
 
         if (
             conflict_info["min_d_eta"] < self.d_eta_threshold
@@ -882,13 +669,10 @@ class AlphaEnv(Env_N):
         self.episode_telemetry["min_safe_gap"] = min(
             self.episode_telemetry["min_safe_gap"], conflict_info["min_d_eta"]
         )
-        self.episode_telemetry["min_distance_gap"] = min(
-            self.episode_telemetry["min_distance_gap"], conflict_info["min_gap"]
-        )
 
         if self.agent_id in self.k.vehicle.get_ids():
             speed = float(self.k.vehicle.get_speed(self.agent_id) or 0.0)
-            accel = float(self.k.vehicle.get_accel(self.agent_id) or 0.0)
+            accel = self._get_current_accel(self.agent_id)
 
             self.episode_telemetry["speeds"].append(speed)
             self.episode_telemetry["accelerations"].append(accel)
@@ -910,11 +694,6 @@ class AlphaEnv(Env_N):
                 prev_accel = self.episode_telemetry["accelerations"][-2]
                 jerk = (accel - prev_accel) / max(self.sim_step, 1e-4)
                 self.episode_telemetry["jerks"].append(float(jerk))
-
-        if crashed:
-            self.episode_telemetry["collision"] = True
-        if goal_reached:
-            self.episode_telemetry["goal_reached"] = True
 
     def _compile_final_telemetry(self, crashed, goal_reached):
         accels = (
@@ -944,13 +723,8 @@ class AlphaEnv(Env_N):
         return {
             "collision": 1 if crashed else 0,
             "success": 1 if goal_reached else 0,
-            "cumulative_progress": float(
-                self.episode_telemetry["cumulative_progress"]
-            ),
             "progress_reward": float(self.episode_telemetry["reward_progress"]),
             "goal_reward": float(self.episode_telemetry["reward_goal"]),
-            "time_penalty": float(self.episode_telemetry["reward_time"]),
-            "gap_penalty": float(self.episode_telemetry["reward_gap"]),
             "collision_penalty": float(
                 self.episode_telemetry["reward_collision"]
             ),
@@ -960,31 +734,16 @@ class AlphaEnv(Env_N):
             ),
             "min_ttc": float(min_ttc),
             "min_safe_gap": float(self.episode_telemetry["min_safe_gap"]),
-            "min_distance_gap": float(
-                self.episode_telemetry["min_distance_gap"]
-                if not np.isinf(self.episode_telemetry["min_distance_gap"])
-                else 99.0
-            ),
             "emergency_braking_count": int(
                 self.episode_telemetry["emergency_braking_count"]
-            ),
-            "unsafe_interactions_count": int(
-                self.episode_telemetry["unsafe_interactions_count"]
-            ),
-            "conflict_fraction": float(
-                self.episode_telemetry["conflict_steps_count"]
-                / max(1, self.episode_telemetry["total_steps"])
             ),
             "traversal_time": float(duration),
             "waiting_time": float(self.episode_telemetry["waiting_time"]),
             "average_speed": float(np.mean(speeds)),
             "stops_count": int(self.episode_telemetry["stops_count"]),
-            "total_distance": float(self.telemetry.get("agent_total_distance", 0.0)),
-            "mean_acceleration": float(np.mean(accels)),
             "max_deceleration": float(
                 self.episode_telemetry["max_deceleration"]
             ),
-            "accel_variance": float(np.var(accels)),
             "mean_abs_jerk": float(np.mean(np.abs(jerks))),
             "jerk_variance": float(np.var(jerks)),
         }

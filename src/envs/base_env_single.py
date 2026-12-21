@@ -6,14 +6,10 @@ import atexit
 import numpy as np
 import random
 import gymnasium as gym
-from flow.renderer.pyglet_renderer import PygletRenderer as Renderer
-from flow.utils.flow_warnings import deprecated_attribute
-from gymnasium.spaces import Box
 from traci.exceptions import FatalTraCIError
 from traci.exceptions import TraCIException
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString
 import sumolib
-from flow.core.util import ensure_dir
 
 # "No conflicting neighbor" sentinel for the raw-seconds safety gap (|d_eta|).
 # Matches the old normalized "1.0 = safe" convention: with the previous tanh
@@ -21,14 +17,6 @@ from flow.core.util import ensure_dir
 # fully separated. AlphaEnv uses this constant.
 D_ETA_SAFE_SENTINEL = 5.0
 from flow.core.kernel import Kernel
-from flow.utils.exceptions import FatalFlowError
-from shapely.geometry import LineString, Point
-
-# ANSI color codes for debugging
-BLUE = '\033[94m'
-RED = '\033[91m'
-CYAN = '\033[96m'
-RESET = '\033[0m'
 
 # Fallback mapping of (incoming edge, outgoing edge) -> internal junction edge.
 # This matches 100m_right_before_left.net.xml. The per-network mapping is read
@@ -47,6 +35,24 @@ DEFAULT_INTERNAL_CONNECTIONS = {
     ('E#T-X', 'E#X-L'): ':X_0',
     ('E#T-X', 'E#X-D'): ':X_1',
     ('E#T-X', 'E#X-R'): ':X_2',
+}
+
+# Turn direction ('l', 's', 'r') for each (incoming, outgoing) connection.
+# This matches 100m_right_before_left.net.xml and is used as a fallback when
+# the net.xml does not provide the 'dir' attribute.
+DEFAULT_CONNECTION_DIRS = {
+    ('E#D-X', 'E#X-R'): 'r',
+    ('E#D-X', 'E#X-T'): 's',
+    ('E#D-X', 'E#X-L'): 'l',
+    ('E#L-X', 'E#X-D'): 'r',
+    ('E#L-X', 'E#X-R'): 's',
+    ('E#L-X', 'E#X-T'): 'l',
+    ('E#R-X', 'E#X-T'): 'r',
+    ('E#R-X', 'E#X-L'): 's',
+    ('E#R-X', 'E#X-D'): 'l',
+    ('E#T-X', 'E#X-L'): 'r',
+    ('E#T-X', 'E#X-D'): 's',
+    ('E#T-X', 'E#X-R'): 'l',
 }
 
 def port_is_available(port):
@@ -147,35 +153,27 @@ def check_ports_available(ports):
 
 
 class Env_N(gym.Env, metaclass=ABCMeta):
-    """
-    """
-    metadata = {'render_modes': ['human']}
+    """Base environment class for the single-agent baseline."""
 
     def __init__(self,
                  env_params,
                  sim_params,
                  network=None,
                  simulator='traci',
-                 scenario=None,
-                 render_mode=None,
                  seed=None,
                  ):
         
         self.agent_id = None 
         self.env_params = env_params
-        if scenario is not None:
-            deprecated_attribute(self, "scenario", "network")
-        self.network = scenario if scenario is not None else network
+        self.network = network
         self.net_params = self.network.net_params
         self.initial_config = self.network.initial_config
         self.sim_params = deepcopy(sim_params)
         self._explicit_seed = int(seed) if seed is not None else None
+        self._episode_seed_offset = 0
         if self._explicit_seed is not None:
             self.sim_params.seed = self._explicit_seed
-        
-        # Rendering setup
-        self.should_render = self.sim_params.render
-        self.sim_params.render = False 
+            self._seed_random_generators(self._explicit_seed)
         
         # Keep a caller-supplied port; otherwise generate a unique one to
         # prevent collisions during parallel training.
@@ -188,10 +186,7 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         
         self.time_counter = 0
         self.step_counter = 0
-        self.step_counter_within_rl_step = 0
         self.initial_state = {}
-        self.state = None
-        self.rl_agent_spawned = False
 
         self.sim_step = sim_params.sim_step
         self.simulator = simulator
@@ -208,7 +203,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             network=self.k.network, sim_params=self.sim_params)
         
         self.k.pass_api(kernel_api)
-        self.available_routes = self.k.network.rts
         self.initial_ids = deepcopy(self.network.vehicles.ids)
 
         # Snapshot for restarts
@@ -229,40 +223,13 @@ class Env_N(gym.Env, metaclass=ABCMeta):
 
         # (in->out) -> internal edge and internal edge -> (out) mappings, parsed
         # from the network's <connection> table at runtime so the geometry is
-        # correct for whichever net.xml is loaded (training vs evaluation use
-        # different junction layouts).
+        # correct for whichever net.xml is loaded.
         self.internal_connections, self.internal_to_out = self._build_connection_maps()
-        # Renderer Setup
-        if self.sim_params.render in ['gray', 'dgray', 'rgb', 'drgb']:
-            save_render = self.sim_params.save_render
-            sight_radius = self.sim_params.sight_radius
-            pxpm = self.sim_params.pxpm
-            show_radius = self.sim_params.show_radius
-            network = []
-            for lane_id in self.k.kernel_api.lane.getIDList():
-                _lane_poly = self.k.kernel_api.lane.getShape(lane_id)
-                lane_poly = [i for pt in _lane_poly for i in pt]
-                network.append(lane_poly)
-            self.renderer = Renderer(
-                network,
-                self.sim_params.render,
-                save_render,
-                sight_radius=sight_radius,
-                pxpm=pxpm,
-                show_radius=show_radius)
-            self.render(reset=True)
-            self.path = os.path.expanduser('~')+'/flow_rendering/' + self.network.name
-            os.makedirs(self.path, exist_ok=True)
-        elif self.sim_params.render in [True, False]:
-            self.path = os.path.expanduser('~')+'/flow_rendering/' + self.network.name
-            os.makedirs(self.path, exist_ok=True)
-        else:
-             raise FatalFlowError('Mode %s is not supported!' % self.sim_params.render)
-        
+
         atexit.register(self.terminate)
 
-    def restart_simulation(self, sim_params, render=None):
-        """Restart simulation logic (Kept identical to original)."""
+    def restart_simulation(self, sim_params):
+        """Restart the simulation."""
         self.k.close()
         if self.simulator == 'traci':
             if hasattr(self.k, 'simulation') and self.k.simulation is not None:
@@ -282,12 +249,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
                         pass
                     sim.sumo_proc = None
 
-        if render is not None:
-            self.sim_params.render = render
-        if sim_params.emission_path is not None:
-            ensure_dir(sim_params.emission_path)
-            self.sim_params.emission_path = sim_params.emission_path
-
         self.k.network.generate_network(self.network)
         self.k.vehicle.initialize(deepcopy(self.network.vehicles))
         kernel_api = self.k.simulation.start_simulation(
@@ -295,17 +256,13 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         self.k.pass_api(kernel_api)
         self.setup_initial_state()
 
-    def _is_in_control_zone(self, veh_id):
-        """
-        Determines if a vehicle is in the control zone.
-        """
-        position = self.k.vehicle.get_2d_position(veh_id)
-        in_box_x = -12 <= position[0] <= 12
-        in_box_y = -12 <= position[1] <= 12
-            
-        return in_box_x and in_box_y
-             
     # --- TELEMETRY HELPERS ---
+    def _seed_random_generators(self, seed):
+        """Seed the RNGs used by route generation."""
+        seed = int(seed)
+        random.seed(seed)
+        np.random.seed(seed % (2 ** 32))
+
     def _init_telemetry(self):
         """Resets telemetry storage for a new episode (Agent Only)."""
         self.telemetry = {
@@ -315,18 +272,20 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             "agent_times": [],           # List of times since spawn for every step agent is alive
             "agent_distances": [],       # List of cumulative distance for every step agent is alive
             "agent_jerks": [],           # List of jerk values for every step agent is alive
-            "agent_safe_gaps": [],       # Per-step min raw |d_eta| in seconds (D_ETA_SAFE_SENTINEL = no neighbor)
-            "agent_waiting_time": 0.0,   # Accumulated time agent speed < 0.1
             "agent_spawn_time": None,    # Time step agent first appeared
             "agent_finish_time": None,   # Time step agent left (success or crash)
-            "agent_collision": False,    # Did agent collide?
-            "agent_success": False,      # Did agent reach goal?
             "agent_total_distance": 0.0, # Approximate distance travelled
-            "reward_speed_total": 0.0,
-            "reward_time_total": 0.0,
-            "reward_action_total": 0.0,
-            "reward_terminal_total": 0.0,
         }
+
+    def _get_current_accel(self, veh_id):
+        """Return the current acceleration from SUMO in m/s^2."""
+        try:
+            accel = self.k.kernel_api.vehicle.getAcceleration(veh_id)
+        except Exception:
+            accel = None
+        if accel is None:
+            accel = self.k.vehicle.get_accel(veh_id)
+        return float(accel) if accel is not None else 0.0
 
     def _update_telemetry_step(self):
         """
@@ -346,16 +305,12 @@ class Env_N(gym.Env, metaclass=ABCMeta):
 
             # 2. Get Agent Physics
             speed = self.k.vehicle.get_speed(self.agent_id)
-            accel = self.k.vehicle.get_accel(self.agent_id)
             if speed is None:
                 speed = 0.0
-            if accel is None:
-                accel = 0.0
+            accel = self._get_current_accel(self.agent_id)
             
             # 3. Update Stats
             self.telemetry["agent_speeds"].append(float(speed))
-            if speed < 0.1:
-                self.telemetry["agent_waiting_time"] += self.sim_step
             self.telemetry["agent_total_distance"] += speed * self.sim_step
             self.telemetry["agent_distances"].append(float(self.telemetry["agent_total_distance"]))
 
@@ -374,77 +329,22 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         # 4. Check Collisions specifically for this agent
         colliding_ids = self.k.kernel_api.simulation.getCollidingVehiclesIDList()
         if self.agent_id in colliding_ids:
-            self.telemetry["agent_collision"] = True
             self.telemetry["agent_finish_time"] = current_time
 
-    def _update_safe_gap_telemetry(self):
-        """
-        Record the per-step safety gap of the RL agent.
-
-        The gap is the minimum absolute time-gap |d_eta| in raw seconds to any
-        conflicting neighbor in the perception radius:
-            - large (≥ D_ETA_SAFE_SENTINEL) → well separated
-            - 0.0  → ego and neighbor arrive at the conflict point simultaneously
-        """
-        if self.agent_id is None or self.agent_id not in self.k.vehicle.get_ids():
-            return
-        nbrs = getattr(self, 'last_neighbors_info', None) or []
-        if nbrs:
-            gap = min(abs(n['d_eta']) for n in nbrs)
-        else:
-            gap = D_ETA_SAFE_SENTINEL
-        self.telemetry["agent_safe_gaps"].append(float(gap))
-
     def _compute_telemetry_stats(self):
-        """
-        Returns the raw agent statistics.
-        Called only when terminated is True.
-        """
-        import numpy as np
-        
-        # Calculate Averages
-        avg_speed = np.mean(self.telemetry["agent_speeds"]) if self.telemetry["agent_speeds"] else 0.0
-        avg_accel = np.mean(self.telemetry["agent_accelerations"]) if self.telemetry["agent_accelerations"] else 0.0
-
-        # Calculate Duration
-        spawn_time = self.telemetry["agent_spawn_time"]
-        # If finish time wasn't set (e.g. timeout), use current time
-        finish_time = self.telemetry["agent_finish_time"] if self.telemetry["agent_finish_time"] else self.time_counter
-        
-        duration = 0.0
-        if spawn_time is not None:
-            duration = finish_time - spawn_time
-
+        """Returns the raw agent statistics when the episode ends."""
         return {
-            "agent_success": self.telemetry["agent_success"],
-            "agent_collision": self.telemetry["agent_collision"],
-            "agent_travel_time": duration,
-            "agent_waiting_time": self.telemetry["agent_waiting_time"],
-            "agent_avg_speed": float(avg_speed),
-            "agent_avg_safe_gap": (
-                float(np.mean(self.telemetry["agent_safe_gaps"]))
-                if self.telemetry["agent_safe_gaps"] else 1.0
-            ),
-            "agent_avg_accel": float(avg_accel),
-            "agent_total_distance": self.telemetry["agent_total_distance"],
             "agent_times": list(self.telemetry["agent_times"]),
             "agent_distances": list(self.telemetry["agent_distances"]),
             "agent_speeds": list(self.telemetry["agent_speeds"]),
             "agent_accelerations": list(self.telemetry["agent_accelerations"]),
             "agent_jerks": list(self.telemetry["agent_jerks"]),
-            "episode_length": self.time_counter,
-            "reward_speed": self.telemetry["reward_speed_total"],
-            "reward_time": self.telemetry["reward_time_total"],
-            "reward_action": self.telemetry["reward_action_total"],
-            "reward_terminal": self.telemetry["reward_terminal_total"]
         }
     
     def step(self, action):
         """
         Advance the environment by one step.
         """
-        self.step_counter_within_rl_step = 0
-        
         # Snapshot of agents before step
         sorted_ids = set(self.sorted_ids)
         if self.agent_id in sorted_ids:
@@ -456,7 +356,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         for inner_step in range(self.env_params.sims_per_step):
             self.time_counter += self.sim_step
             self.step_counter += 1
-            self.step_counter_within_rl_step = inner_step
             
             self._apply_non_rl_controls()
                 
@@ -465,14 +364,9 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             self.k.update(reset=False)
             
             self._update_telemetry_step()
-            
-            if self.sim_params.render:
-                self.k.vehicle.update_vehicle_colors()
-       
-        
+
         # 3. Retrieve Observations
         obs = self.get_state()
-        self._update_safe_gap_telemetry()
         colliding_ids = set(self.k.kernel_api.simulation.getCollidingVehiclesIDList())
         rl_ids_set = set(self.k.vehicle.get_rl_ids())
         rl_crash_ids = colliding_ids & rl_ids_set  # Only RL vehicles that actually crashed
@@ -484,15 +378,10 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         # Only terminate if an RL agent crashed OR successfully arrived
         terminated = crashed or goal_reached
         
-        # Update agent-only telemetry flags
-        if goal_reached:
-           self.telemetry["agent_success"] = True
-           if self.telemetry["agent_finish_time"] is None:
-                self.telemetry["agent_finish_time"] = self.time_counter
-        if crashed:
-            self.telemetry["agent_collision"] = True
+        if goal_reached and self.telemetry["agent_finish_time"] is None:
+            self.telemetry["agent_finish_time"] = self.time_counter
         
-        reward = self.compute_reward(self.agent_id, crashed, goal_reached, current_action=action)
+        reward = self.compute_reward(self.agent_id, crashed, goal_reached)
         
         # --- COMPUTE TELEMETRY ---
         telemetry_stats = None
@@ -502,7 +391,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         infos = {}
         if telemetry_stats is not None:
             infos["telemetry"] = telemetry_stats
-        infos["neighbors"] = self.last_neighbors_info 
         return obs, reward, terminated, truncated, infos
 
     def _apply_non_rl_controls(self):
@@ -523,13 +411,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             self.k.vehicle.apply_lane_change(
                 self.k.vehicle.get_controlled_lc_ids(), direction=direction)
 
-    def seed(self, seed=None):
-        """Seed the environment and traffic simulator."""
-        if seed is not None:
-            self._explicit_seed = int(seed)
-            self.sim_params.seed = self._explicit_seed
-        return [self.sim_params.seed]
-
     def reset(self, *, seed=None, options=None):
         """
         Reset the environment with a spawn safety valve.
@@ -541,8 +422,6 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         # Call parent reset (if using gymnasium.Env, though Env_N inherits directly from gym.Env)
         super().reset(seed=seed)
         
-        self.last_action = 0.0
-        self.last_progress = 0.0
         self.last_neighbors_info = []
         # Ensure observation space is respected (Box vs Discrete check might be needed depending on subclass)
         if hasattr(self.observation_space, 'shape'):
@@ -551,12 +430,7 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             self.last_obs = np.zeros(0, dtype=np.float32)
 
         self.time_counter = 0
-        self.rl_agent_spawned = False
         self.agent_id = None
-
-        if self.should_render:
-            self.sim_params.render = True
-            self.restart_simulation(self.sim_params)
 
         # Standard Flow restart logic
         if self.sim_params.restart_instance or (self.step_counter > 2e6 and self.simulator != 'aimsun'):
@@ -565,9 +439,13 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             if seed is not None:
                 self.sim_params.seed = int(seed)
             elif getattr(self, "_explicit_seed", None) is not None:
-                self.sim_params.seed = self._explicit_seed
+                self.sim_params.seed = (
+                    self._explicit_seed + self._episode_seed_offset
+                )
+                self._episode_seed_offset += 1
             else:
                 self.sim_params.seed = random.randint(0, 100000)
+            self._seed_random_generators(self.sim_params.seed)
             
             self.k.vehicle = deepcopy(self.initial_vehicles)
             self.k.vehicle.master_kernel = self.k
@@ -599,22 +477,18 @@ class Env_N(gym.Env, metaclass=ABCMeta):
 
         self.k.simulation.simulation_step()
         self.k.update(reset=True)
-        
-        if self.sim_params.render:
-            self.k.vehicle.update_vehicle_colors()
-        
-        
+
+        # Warmup steps only advance the simulation, not the episode clock.
         while not self.k.vehicle.get_rl_ids():
             self._apply_non_rl_controls()
             self.k.simulation.simulation_step()
             self.k.update(reset=False)
-            self.time_counter += self.sim_step
             self.step_counter += 1
 
         # Now that the agent exists, grab the FIRST real observation
         rl_ids = self.k.vehicle.get_rl_ids()
-        self.agent_id = rl_ids[0]  
-        self.rl_agent_spawned = True
+        self.agent_id = rl_ids[0]
+        self.telemetry["agent_spawn_time"] = self.time_counter
         self.k.vehicle.set_color(self.agent_id, (255, 0, 0))
             
         obs = self.get_state()
@@ -638,6 +512,7 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             internal_to_out : {internal_edge: to_edge}
         """
         connections = {}
+        connection_dirs = {}
         net_file = getattr(self.net_params, 'template', None)
         if net_file and os.path.exists(net_file):
             import xml.etree.ElementTree as ET
@@ -652,11 +527,21 @@ class Env_N(gym.Env, metaclass=ABCMeta):
                         # the lane suffix to get the internal EDGE id (':X_3').
                         internal_edge = via.rsplit('_', 1)[0] if via.startswith(':') else via
                         connections[(from_edge, to_edge)] = internal_edge
+                        direction = conn.get('dir')
+                        if direction:
+                            connection_dirs[(from_edge, to_edge)] = direction
             except Exception:
                 connections = {}
+                connection_dirs = {}
 
         if not connections:
             connections = DEFAULT_INTERNAL_CONNECTIONS
+            connection_dirs = dict(DEFAULT_CONNECTION_DIRS)
+        elif not connection_dirs:
+            connection_dirs = dict(DEFAULT_CONNECTION_DIRS)
+
+        # Stored on the env so AlphaEnv can encode turn intentions.
+        self.connection_dirs = connection_dirs
 
         internal_to_out = {}
         for (_, to_edge), internal_edge in connections.items():
@@ -741,7 +626,7 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         pass
 
     @abstractmethod
-    def compute_reward(self, agent_id, fail, goal_reached, **kwargs):
+    def compute_reward(self, agent_id, fail, goal_reached):
         pass
 
     def setup_initial_state(self):
@@ -822,109 +707,5 @@ class Env_N(gym.Env, metaclass=ABCMeta):
                                 pass
                             sim.kernel_api = None
                 self.k = None
-
-            if hasattr(self, 'sim_params') and getattr(self.sim_params, 'render', None) in ['gray', 'dgray', 'rgb', 'drgb']:
-                if hasattr(self, 'renderer') and self.renderer is not None:
-                    try:
-                        self.renderer.close()
-                    except Exception:
-                        pass
         except Exception:
             pass
-    def render(self, reset=False, buffer_length=5):
-        """Render a frame.
-
-        Parameters
-        ----------
-        reset : bool
-            set to True to reset the buffer
-        buffer_length : int
-            length of the buffer
-        """
-        if self.sim_params.render in ['gray', 'dgray', 'rgb', 'drgb']:
-            # render a frame
-            self.pyglet_render()
-
-            # cache rendering
-            if reset:
-                self.frame_buffer = [self.frame.copy() for _ in range(5)]
-                self.sights_buffer = [self.sights.copy() for _ in range(5)]
-            else:
-                if self.step_counter % int(1/self.sim_step) == 0:
-                    self.frame_buffer.append(self.frame.copy())
-                    self.sights_buffer.append(self.sights.copy())
-                if len(self.frame_buffer) > buffer_length:
-                    self.frame_buffer.pop(0)
-                    self.sights_buffer.pop(0)
-        elif (self.sim_params.render is True) and self.sim_params.save_render:
-            # sumo-gui render
-            self.k.kernel_api.gui.screenshot("View #0", self.path+"/frame_%06d.png" % self.time_counter)
-
-    def pyglet_render(self):
-        """Render a frame using pyglet."""
-        # get human and RL simulation status
-        human_idlist = self.k.vehicle.get_human_ids()
-        machine_idlist = self.k.vehicle.get_rl_ids()
-        human_logs = []
-        human_orientations = []
-        human_dynamics = []
-        machine_logs = []
-        machine_orientations = []
-        machine_dynamics = []
-        max_speed = self.k.network.max_speed()
-        for id in human_idlist:
-            # Force tracking human vehicles by adding "track" in vehicle id.
-            # The tracked human vehicles will be treated as machine vehicles.
-            if 'track' in id:
-                machine_logs.append(
-                    [self.k.vehicle.get_timestep(id),
-                     self.k.vehicle.get_timedelta(id),
-                     id])
-                machine_orientations.append(
-                    self.k.vehicle.get_orientation(id))
-                machine_dynamics.append(
-                    self.k.vehicle.get_speed(id)/max_speed)
-            else:
-                human_logs.append(
-                    [self.k.vehicle.get_timestep(id),
-                     self.k.vehicle.get_timedelta(id),
-                     id])
-                human_orientations.append(
-                    self.k.vehicle.get_orientation(id))
-                human_dynamics.append(
-                    self.k.vehicle.get_speed(id)/max_speed)
-        for id in machine_idlist:
-            machine_logs.append(
-                [self.k.vehicle.get_timestep(id),
-                 self.k.vehicle.get_timedelta(id),
-                 id])
-            machine_orientations.append(
-                self.k.vehicle.get_orientation(id))
-            machine_dynamics.append(
-                self.k.vehicle.get_speed(id)/max_speed)
-
-        # step the renderer
-        self.frame = self.renderer.render(human_orientations,
-                                          machine_orientations,
-                                          human_dynamics,
-                                          machine_dynamics,
-                                          human_logs,
-                                          machine_logs)
-
-        # get local observation of RL vehicles
-        self.sights = []
-        for id in human_idlist:
-            # Force tracking human vehicles by adding "track" in vehicle id.
-            # The tracked human vehicles will be treated as machine vehicles.
-            if "track" in id:
-                orientation = self.k.vehicle.get_orientation(id)
-                sight = self.renderer.get_sight(
-                    orientation, id)
-                self.sights.append(sight)
-        for id in machine_idlist:
-            orientation = self.k.vehicle.get_orientation(id)
-            sight = self.renderer.get_sight(
-                orientation, id)
-            self.sights.append(sight)
-
-

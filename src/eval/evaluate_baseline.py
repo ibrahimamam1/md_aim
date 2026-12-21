@@ -15,7 +15,6 @@ import os
 import random
 import sys
 import time
-from copy import deepcopy
 
 import numpy as np
 
@@ -48,8 +47,6 @@ CSV_HEADER = [
     "jerk_variance",
     "progress_reward",
     "goal_reward",
-    "time_penalty",
-    "gap_penalty",
     "collision_penalty",
     "total_reward",
     "time_profile",
@@ -93,12 +90,6 @@ def parse_args():
         type=int,
         default=(os.environ.get("SUMO_PORT") or None),
         help="SUMO/TraCI port. Default: choose a free port.",
-    )
-    parser.add_argument(
-        "--render",
-        action="store_true",
-        default=False,
-        help="Render SUMO simulation.",
     )
     parser.add_argument(
         "--output_dir",
@@ -176,7 +167,6 @@ def evaluate():
                         lambda s=run_seed: create_scenario_env(
                             scenario_id=scen_id,
                             root_dir=root_dir,
-                            render=args.render,
                             seed=s,
                             port=args.port,
                         )
@@ -222,8 +212,6 @@ def evaluate():
                     "jerk_variance": f"{telemetry.get('jerk_variance', 0.0):.4f}",
                     "progress_reward": f"{telemetry.get('progress_reward', 0.0):.4f}",
                     "goal_reward": f"{telemetry.get('goal_reward', 0.0):.4f}",
-                    "time_penalty": f"{telemetry.get('time_penalty', 0.0):.4f}",
-                    "gap_penalty": f"{telemetry.get('gap_penalty', 0.0):.4f}",
                     "collision_penalty": f"{telemetry.get('collision_penalty', 0.0):.4f}",
                     "total_reward": f"{telemetry.get('total_reward', 0.0):.4f}",
                     "time_profile": fmt_arr(base_telemetry.get("agent_times", [])),
@@ -258,15 +246,15 @@ def evaluate():
 
                 scenario_runs.append(
                     {
-                        "collision": float(row["collision"]),
-                        "success": float(row["success"]),
-                        "avg_speed": float(row["avg_speed"]),
+                        "collision_rate": float(row["collision"]),
+                        "success_rate": float(row["success"]),
+                        "average_speed": float(row["avg_speed"]),
                         "min_safe_gap": float(row["min_safe_gap"]),
                         "min_ttc": float(row["min_ttc"]),
                         "traversal_time": float(row["traversal_time"]),
                         "waiting_time": float(row["waiting_time"]),
-                        "near_collision_count": float(row["near_collision_count"]),
-                        "emergency_braking_count": float(
+                        "near_collision_mean": float(row["near_collision_count"]),
+                        "emergency_braking_mean": float(
                             row["emergency_braking_count"]
                         ),
                         "mean_abs_jerk": float(row["mean_abs_jerk"]),
@@ -281,48 +269,75 @@ def evaluate():
                 )
 
         if scenario_runs:
-            summary = {
-                "seed": args.seed,
-                "collision_rate": float(
-                    np.mean([r["collision"] for r in scenario_runs])
-                ),
-                "success_rate": float(
-                    np.mean([r["success"] for r in scenario_runs])
-                ),
-                "average_speed": float(
-                    np.mean([r["avg_speed"] for r in scenario_runs])
-                ),
-                "min_safe_gap": float(
-                    np.mean([r["min_safe_gap"] for r in scenario_runs])
-                ),
-                "min_ttc": float(np.mean([r["min_ttc"] for r in scenario_runs])),
-                "traversal_time": float(
-                    np.mean([r["traversal_time"] for r in scenario_runs])
-                ),
-                "waiting_time": float(
-                    np.mean([r["waiting_time"] for r in scenario_runs])
-                ),
-                "near_collision_mean": float(
-                    np.mean([r["near_collision_count"] for r in scenario_runs])
-                ),
-                "emergency_braking_mean": float(
-                    np.mean(
-                        [r["emergency_braking_count"] for r in scenario_runs]
-                    )
-                ),
-                "mean_abs_jerk": float(
-                    np.mean([r["mean_abs_jerk"] for r in scenario_runs])
-                ),
-                "runs_count": len(scenario_runs),
-            }
+            summary = {"seed": args.seed}
+            for key in scenario_runs[0]:
+                summary[key] = float(np.mean([r[key] for r in scenario_runs]))
+            summary["runs_count"] = len(scenario_runs)
             all_scenario_summaries[scen_id] = summary
 
     summary_file = os.path.join(out_dir, "evaluation_summary.json")
     with open(summary_file, "w") as f:
         json.dump(all_scenario_summaries, f, indent=2)
 
+    print_evaluation_summary(all_scenario_summaries)
     print(f"\nEvaluation summary saved -> {summary_file}")
     print("\n--- EVALUATION COMPLETE ---\n")
+
+
+SUMMARY_COLUMNS = [
+    ("runs_count", "Runs", 5, "d"),
+    ("success_rate", "Success", 8, ".3f"),
+    ("collision_rate", "Collision", 9, ".3f"),
+    ("average_speed", "AvgSpd", 8, ".2f"),
+    ("traversal_time", "TT[s]", 8, ".2f"),
+    ("waiting_time", "Wait[s]", 8, ".2f"),
+    ("min_ttc", "MinTTC", 8, ".2f"),
+    ("min_safe_gap", "SafeGap", 8, ".2f"),
+    ("near_collision_mean", "NearCol", 8, ".2f"),
+    ("emergency_braking_mean", "EmBrake", 8, ".2f"),
+    ("mean_abs_jerk", "Jerk", 8, ".2f"),
+]
+
+
+def print_evaluation_summary(all_scenario_summaries):
+    """Prints a compact summary table for all evaluated scenarios."""
+    if not all_scenario_summaries:
+        return
+
+    def format_row(label, data):
+        cells = [f"{label:<9}"]
+        for key, _, width, spec in SUMMARY_COLUMNS:
+            cells.append(f"{data[key]:>{width}{spec}}")
+        return " ".join(cells)
+
+    header = " ".join(
+        [f"{'Scenario':<9}"]
+        + [f"{title:>{width}}" for _, title, width, _ in SUMMARY_COLUMNS]
+    )
+    line = "-" * len(header)
+    print("\n" + "=" * len(header))
+    print(" EVALUATION SUMMARY")
+    print(line)
+    print(header)
+    print(line)
+    for scen_id, summary in all_scenario_summaries.items():
+        print(format_row(scen_id, summary))
+
+    total_runs = sum(
+        int(summary["runs_count"])
+        for summary in all_scenario_summaries.values()
+    )
+    overall = {"runs_count": total_runs}
+    for key in next(iter(all_scenario_summaries.values())):
+        if key in ("seed", "runs_count"):
+            continue
+        overall[key] = sum(
+            float(summary[key]) * int(summary["runs_count"])
+            for summary in all_scenario_summaries.values()
+        ) / float(total_runs)
+    print(line)
+    print(format_row("Overall", overall))
+    print("=" * len(header))
 
 
 if __name__ == "__main__":

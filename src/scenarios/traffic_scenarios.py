@@ -13,8 +13,11 @@ The West edge (E#L-X) is the ego spawn edge. It has no background inflow.
 """
 
 import os
+import random
 import sys
 from copy import deepcopy
+
+import numpy as np
 
 sys.path.append(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -39,7 +42,7 @@ HIGH_RATE = 400
 NON_WEST_EDGES = ("N", "S", "E")
 
 
-def build_inflows(traffic_rate, rl_prob=0.8, warmup_steps=50):
+def build_inflows(traffic_rate, rl_prob=0.3, warmup_steps=50):
     """Builds InFlows from directional traffic rates (veh/hour)."""
     inflow = InFlows()
     inflow.add(
@@ -97,14 +100,13 @@ def get_scenario_definition(scenario_id, root_dir):
 
     net_file = os.path.join(net_dir, "100m_right_before_left.net.xml")
     net_class = AsymmetricRandomNetwork
-    perception_radius_override = None
 
     non_rl_min_gap = 2.5
     non_rl_tau = 0.8
     non_rl_accel = 2.6
     non_rl_decel = 4.5
     non_rl_speed_factor = 1.0
-    non_rl_speed_dev = 0.1
+    non_rl_speed_dev = 0.0
     non_rl_impatience = 0.0
 
     if scen == "S1":
@@ -154,11 +156,11 @@ def get_scenario_definition(scenario_id, root_dir):
     else:
         raise ValueError(f"Unknown scenario ID: {scenario_id}. Choose S1..S5.")
 
-    inflows = build_inflows(traffic_rates, rl_prob=0.8, warmup_steps=warmup_steps)
+    inflows = build_inflows(traffic_rates, rl_prob=0.3, warmup_steps=warmup_steps)
 
     vehicles = VehicleParams()
     rl_cfp = SumoCarFollowingParams(
-        speed_mode=0,
+        speed_mode=1,
         accel=max_accel,
         decel=max_decel,
         sigma=0.0,
@@ -166,7 +168,7 @@ def get_scenario_definition(scenario_id, root_dir):
         min_gap=min_gap,
         max_speed=max_speed,
         speed_factor=1.0,
-        speed_dev=0.1,
+        speed_dev=0.0,
         impatience=0.0,
         car_follow_model="IDM",
     )
@@ -258,28 +260,26 @@ def get_scenario_definition(scenario_id, root_dir):
         "initial_config": initial_config,
         "env_params": env_params,
         "sim_params": sim_params,
-        "perception_radius_override": perception_radius_override,
     }
 
 
 def create_scenario_env(
     scenario_id,
     root_dir,
-    render=False,
     seed=None,
     port=None,
-    **env_kwargs,
 ):
     """Creates an AlphaEnv configured for the specified scenario."""
     from src.envs.alpha_env import AlphaEnv
 
     scen_def = get_scenario_definition(scenario_id, root_dir)
     sim_params = deepcopy(scen_def["sim_params"])
-    sim_params.render = render
     if port is not None:
         sim_params.port = int(port)
     if seed is not None:
         sim_params.seed = int(seed)
+        random.seed(int(seed))
+        np.random.seed(int(seed) % (2 ** 32))
 
     net = scen_def["net_class"](
         name=f"Scenario_{scenario_id}",
@@ -294,8 +294,6 @@ def create_scenario_env(
         sim_params=sim_params,
         network=net,
         simulator="traci",
-        perception_radius_override=scen_def["perception_radius_override"],
         seed=seed,
-        **env_kwargs,
     )
     return env
