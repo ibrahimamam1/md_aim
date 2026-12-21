@@ -4,14 +4,14 @@ train_baseline.py
 Train the single baseline agent with the cross-attention policy.
 
 The baseline uses:
-  - Fixed discount gamma (0.99 by default)
+  - Fixed discount gamma (0.998 by default)
   - Single value head
   - Standard PPO
   - The 47-dim observation and scalar reward from AlphaEnv
 
 Usage:
   python src/configs/train_baseline.py
-  python src/configs/train_baseline.py --timesteps 800000 --num_workers 24
+  python src/configs/train_baseline.py --timesteps 2000000 --num_workers 48
 """
 
 import argparse
@@ -54,9 +54,11 @@ from src.models.attention_model import AttentionFeatureExtractor
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train the baseline intersection agent.")
-    # Discount
-    parser.add_argument("--gamma", type=float, default=0.99,
+    # Discount & GAE
+    parser.add_argument("--gamma", type=float, default=0.998,
                         help="Fixed discount factor.")
+    parser.add_argument("--gae_lambda", type=float, default=0.95,
+                        help="GAE lambda parameter.")
     # Reward parameters
     parser.add_argument("--collision_penalty", type=float, default=-1.0,
                         help="Terminal collision penalty.")
@@ -65,14 +67,16 @@ def parse_args():
     parser.add_argument("--progress_reward", type=float, default=0.001,
                         help="Per-step reward when the agent moves forward.")
     # Training
-    parser.add_argument("--timesteps", type=int, default=1000000,
+    parser.add_argument("--timesteps", type=int, default=2_000_000,
                         help="Total training timesteps.")
-    parser.add_argument("--num_workers", type=int, default=24,
+    parser.add_argument("--num_workers", type=int, default=48,
                         help="Number of parallel environment workers.")
-    parser.add_argument("--n_steps", type=int, default=512,
+    parser.add_argument("--n_steps", type=int, default=128,
                         help="Rollout length per worker.")
-    parser.add_argument("--batch_size", type=int, default=128,
-                        help="Minibatch size.")
+    parser.add_argument("--batch_size", type=int, default=None,
+                        help="Minibatch size (default: 0.25 * num_workers * n_steps, i.e. 1536).")
+    parser.add_argument("--n_epochs", type=int, default=4,
+                        help="Number of PPO epochs per rollout.")
     parser.add_argument("--learning_rate", type=float, default=3e-4,
                         help="Learning rate.")
     parser.add_argument("--seed", type=int, default=42,
@@ -312,6 +316,10 @@ def train_run(cfg):
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
 
+    rollout_batch_size = cfg.num_workers * cfg.n_steps
+    if cfg.batch_size is None:
+        cfg.batch_size = max(1, rollout_batch_size // 4)
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = (
         f"baseline_g{cfg.gamma}_lr{cfg.learning_rate}_s{cfg.seed}_{timestamp}"
@@ -335,7 +343,10 @@ def train_run(cfg):
     print(f" Checkpoint root : {checkpoint_root}")
     print(f" Tensorboard dir : {tensorboard_dir}")
     print(f" Gamma           : {cfg.gamma}")
+    print(f" GAE lambda      : {cfg.gae_lambda}")
     print(f" Timesteps       : {cfg.timesteps} across {cfg.num_workers} workers")
+    print(f" Rollout batch   : {rollout_batch_size} ({cfg.num_workers} x {cfg.n_steps})")
+    print(f" Minibatch size  : {cfg.batch_size} | Epochs : {cfg.n_epochs}")
     print(f" Learning rate   : {cfg.learning_rate}")
     print(f" Seed            : {cfg.seed}")
     print("=" * 76 + "\n")
@@ -381,8 +392,8 @@ def train_run(cfg):
         n_steps=cfg.n_steps,
         batch_size=cfg.batch_size,
         seed=cfg.seed,
-        n_epochs=4,
-        gae_lambda=0.95,
+        n_epochs=cfg.n_epochs,
+        gae_lambda=cfg.gae_lambda,
         clip_range=0.25,
         max_grad_norm=0.5,
         ent_coef=0.01,

@@ -11,7 +11,7 @@ Outputs for each run:
 
 Usage:
   bash run.sh
-  bash run.sh --timesteps 1000000 --num_workers 24
+  bash run.sh --timesteps 2000000 --num_workers 48
   bash run.sh --n_sims 20 --scenarios S1 S2 S3 S4 S5
 """
 
@@ -27,22 +27,26 @@ def parse_args():
         description="Train the baseline agent and evaluate the final checkpoint."
     )
     # Training arguments
-    parser.add_argument("--gamma", type=float, default=0.99,
+    parser.add_argument("--gamma", type=float, default=0.998,
                         help="Fixed discount factor.")
+    parser.add_argument("--gae_lambda", type=float, default=0.95,
+                        help="GAE lambda parameter.")
     parser.add_argument("--collision_penalty", type=float, default=-1.0,
                         help="Terminal collision penalty.")
     parser.add_argument("--goal_reward", type=float, default=1.0,
                         help="Terminal goal reward.")
     parser.add_argument("--progress_reward", type=float, default=0.001,
                         help="Per-step reward when the agent moves forward.")
-    parser.add_argument("--timesteps", type=int, default=1000000,
+    parser.add_argument("--timesteps", type=int, default=2_000_000,
                         help="Total training timesteps.")
-    parser.add_argument("--num_workers", type=int, default=24,
+    parser.add_argument("--num_workers", type=int, default=48,
                         help="Number of parallel environment workers.")
-    parser.add_argument("--n_steps", type=int, default=512,
+    parser.add_argument("--n_steps", type=int, default=128,
                         help="Rollout length per worker.")
-    parser.add_argument("--batch_size", type=int, default=128,
-                        help="Minibatch size.")
+    parser.add_argument("--batch_size", type=int, default=None,
+                        help="Minibatch size (default: 0.25 * num_workers * n_steps, i.e. 1536).")
+    parser.add_argument("--n_epochs", type=int, default=4,
+                        help="Number of PPO epochs per rollout.")
     parser.add_argument("--learning_rate", type=float, default=3e-4,
                         help="Learning rate.")
     parser.add_argument("--seed", type=int, default=42,
@@ -77,18 +81,21 @@ def main():
         sys.executable,
         os.path.join(root_dir, "src", "configs", "train_baseline.py"),
         "--gamma", str(args.gamma),
+        "--gae_lambda", str(args.gae_lambda),
         "--collision_penalty", str(args.collision_penalty),
         "--goal_reward", str(args.goal_reward),
         "--progress_reward", str(args.progress_reward),
         "--timesteps", str(args.timesteps),
         "--num_workers", str(args.num_workers),
         "--n_steps", str(args.n_steps),
-        "--batch_size", str(args.batch_size),
+        "--n_epochs", str(args.n_epochs),
         "--learning_rate", str(args.learning_rate),
         "--seed", str(args.seed),
         "--checkpoint_dir", checkpoint_dir,
         "--tensorboard_dir", tensorboard_dir,
     ]
+    if args.batch_size is not None:
+        train_cmd.extend(["--batch_size", str(args.batch_size)])
     if args.port is not None:
         train_cmd.extend(["--port", str(args.port)])
 
