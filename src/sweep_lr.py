@@ -22,7 +22,6 @@ Usage:
 """
 
 import argparse
-import csv
 import json
 import os
 import subprocess
@@ -31,6 +30,15 @@ import time
 from datetime import datetime
 
 import numpy as np
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.sweep_utils import (
+    aggregate_grouped_rows,
+    build_base_row,
+    load_evaluation_summary,
+    write_results_csv,
+    write_summary_csv,
+)
 
 
 def parse_args():
@@ -121,82 +129,13 @@ def get_learning_rates(args):
     return [float(lr) for lr in np.geomspace(args.lr_min, args.lr_max, args.num_lrs)]
 
 
-def compute_overall_metrics(summary_path):
-    """Aggregate weighted-mean metrics across scenarios from evaluation_summary.json."""
-    with open(summary_path) as f:
-        per_scen = json.load(f)
-    if not per_scen:
-        return {}
-
-    total_runs = sum(int(s["runs_count"]) for s in per_scen.values())
-    if total_runs <= 0:
-        return {}
-
-    metric_keys = [
-        k for k in next(iter(per_scen.values())).keys()
-        if k not in ("seed", "runs_count")
-    ]
-    overall = {"eval_runs": total_runs}
-    for key in metric_keys:
-        overall[key] = sum(
-            float(s[key]) * int(s["runs_count"]) for s in per_scen.values()
-        ) / float(total_runs)
-    return overall
-
-
 def write_sweep_tables(sweep_dir, rows):
     """Write per-run and per-LR aggregated CSVs and print a summary table."""
-    if not rows:
+    results_csv = write_results_csv(sweep_dir, rows)
+    summary_rows = aggregate_grouped_rows(rows, "learning_rate", sort_fn=float)
+    summary_csv = write_summary_csv(sweep_dir, summary_rows)
+    if not summary_rows:
         return
-
-    results_csv = os.path.join(sweep_dir, "sweep_results.csv")
-    fieldnames = list(rows[0].keys())
-    with open(results_csv, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-    ok_rows = [r for r in rows if r["status"] == "ok" and "success_rate" in r]
-    if not ok_rows:
-        return
-
-    grouped = {}
-    for row in ok_rows:
-        grouped.setdefault(row["learning_rate"], []).append(row)
-
-    summary_rows = []
-    metric_keys = [
-        "success_rate",
-        "collision_rate",
-        "average_speed",
-        "traversal_time",
-        "waiting_time",
-        "min_ttc",
-        "min_safe_gap",
-        "mean_abs_jerk",
-        "train_seconds",
-    ]
-    for lr in sorted(grouped.keys()):
-        group = grouped[lr]
-        entry = {
-            "learning_rate": lr,
-            "n_seeds": len(group),
-        }
-        for key in metric_keys:
-            vals = [float(r[key]) for r in group if r.get(key) not in (None, "")]
-            if vals:
-                entry[f"{key}_mean"] = float(np.mean(vals))
-                entry[f"{key}_std"] = float(np.std(vals))
-            else:
-                entry[f"{key}_mean"] = ""
-                entry[f"{key}_std"] = ""
-        summary_rows.append(entry)
-
-    summary_csv = os.path.join(sweep_dir, "sweep_summary.csv")
-    with open(summary_csv, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(summary_rows)
 
     print("\n" + "=" * 86)
     print(" LEARNING RATE SWEEP SUMMARY")
@@ -311,24 +250,7 @@ def main():
             if args.port is not None:
                 train_cmd.extend(["--port", str(args.port)])
 
-            row = {
-                "learning_rate": lr,
-                "seed": seed,
-                "status": "ok",
-                "train_seconds": "",
-                "eval_runs": "",
-                "success_rate": "",
-                "collision_rate": "",
-                "average_speed": "",
-                "traversal_time": "",
-                "waiting_time": "",
-                "min_ttc": "",
-                "min_safe_gap": "",
-                "near_collision_mean": "",
-                "emergency_braking_mean": "",
-                "mean_abs_jerk": "",
-                "run_dir": run_dir,
-            }
+            row = build_base_row(run_dir, seed, learning_rate=lr)
 
             t0 = time.monotonic()
             try:
@@ -352,7 +274,8 @@ def main():
 
                     summary_path = os.path.join(evaluation_dir, "evaluation_summary.json")
                     if os.path.exists(summary_path):
-                        row.update(compute_overall_metrics(summary_path))
+                        _, overall = load_evaluation_summary(summary_path)
+                        row.update(overall)
             except subprocess.CalledProcessError as exc:
                 row["train_seconds"] = round(time.monotonic() - t0, 2)
                 row["status"] = f"failed (exit {exc.returncode})"

@@ -77,6 +77,13 @@ def parse_args():
                         help="Minibatch size (default: 0.25 * num_workers * n_steps, i.e. 1536).")
     parser.add_argument("--n_epochs", type=int, default=4,
                         help="Number of PPO epochs per rollout.")
+    parser.add_argument("--arch", type=str, default="mlp",
+                        choices=["mlp", "gru", "lstm"],
+                        help="Actor-critic temporal head architecture.")
+    parser.add_argument("--rnn_hidden_size", type=int, default=256,
+                        help="Hidden size for GRU/LSTM layers.")
+    parser.add_argument("--n_rnn_layers", type=int, default=1,
+                        help="Number of stacked GRU/LSTM layers.")
     parser.add_argument("--learning_rate", type=float, default=3e-4,
                         help="Learning rate.")
     parser.add_argument("--seed", type=int, default=42,
@@ -322,7 +329,7 @@ def train_run(cfg):
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = (
-        f"baseline_g{cfg.gamma}_lr{cfg.learning_rate}_s{cfg.seed}_{timestamp}"
+        f"baseline_{cfg.arch}_g{cfg.gamma}_lr{cfg.learning_rate}_s{cfg.seed}_{timestamp}"
     )
 
     checkpoint_root = cfg.checkpoint_dir or os.path.join(
@@ -340,6 +347,7 @@ def train_run(cfg):
     print("\n" + "=" * 76)
     print(" Baseline PPO Training (cross-attention policy)")
     print(f" Run name        : {run_name}")
+    print(f" Architecture    : {cfg.arch}")
     print(f" Checkpoint root : {checkpoint_root}")
     print(f" Tensorboard dir : {tensorboard_dir}")
     print(f" Gamma           : {cfg.gamma}")
@@ -383,8 +391,32 @@ def train_run(cfg):
         net_arch=dict(pi=[256, 256], vf=[256, 256]),
     )
 
-    model = PPO(
-        "MlpPolicy",
+    if cfg.arch == "mlp":
+        algo_cls = PPO
+        policy = "MlpPolicy"
+    else:
+        try:
+            from sb3_contrib import RecurrentPPO
+        except ImportError as exc:
+            raise ImportError(
+                "sb3-contrib is required for --arch gru/lstm. "
+                "Install it with: pip install sb3-contrib"
+            ) from exc
+
+        algo_cls = RecurrentPPO
+        policy_kwargs.update(
+            lstm_hidden_size=cfg.rnn_hidden_size,
+            n_lstm_layers=cfg.n_rnn_layers,
+        )
+        if cfg.arch == "lstm":
+            policy = "MlpLstmPolicy"
+        else:
+            from src.models.recurrent_policies import GRUActorCriticPolicy
+
+            policy = GRUActorCriticPolicy
+
+    model = algo_cls(
+        policy,
         vec_env,
         gamma=cfg.gamma,
         policy_kwargs=policy_kwargs,

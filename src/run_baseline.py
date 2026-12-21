@@ -47,6 +47,13 @@ def parse_args():
                         help="Minibatch size (default: 0.25 * num_workers * n_steps, i.e. 1536).")
     parser.add_argument("--n_epochs", type=int, default=4,
                         help="Number of PPO epochs per rollout.")
+    parser.add_argument("--arch", type=str, default="mlp",
+                        choices=["mlp", "gru", "lstm"],
+                        help="Actor-critic temporal head architecture.")
+    parser.add_argument("--rnn_hidden_size", type=int, default=256,
+                        help="Hidden size for GRU/LSTM layers.")
+    parser.add_argument("--n_rnn_layers", type=int, default=1,
+                        help="Number of stacked GRU/LSTM layers.")
     parser.add_argument("--learning_rate", type=float, default=3e-4,
                         help="Learning rate.")
     parser.add_argument("--seed", type=int, default=42,
@@ -68,7 +75,7 @@ def main():
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = (
-        f"baseline_g{args.gamma}_lr{args.learning_rate}_s{args.seed}_{timestamp}"
+        f"baseline_{args.arch}_g{args.gamma}_lr{args.learning_rate}_s{args.seed}_{timestamp}"
     )
     run_dir = os.path.join(root_dir, "results", "baseline", run_name)
     checkpoint_dir = os.path.join(run_dir, "checkpoints")
@@ -89,6 +96,9 @@ def main():
         "--num_workers", str(args.num_workers),
         "--n_steps", str(args.n_steps),
         "--n_epochs", str(args.n_epochs),
+        "--arch", args.arch,
+        "--rnn_hidden_size", str(args.rnn_hidden_size),
+        "--n_rnn_layers", str(args.n_rnn_layers),
         "--learning_rate", str(args.learning_rate),
         "--seed", str(args.seed),
         "--checkpoint_dir", checkpoint_dir,
@@ -111,6 +121,7 @@ def main():
         "--n_sims", str(args.n_sims),
         "--seed", str(args.seed),
         "--output_dir", evaluation_dir,
+        "--arch", args.arch,
     ]
     if args.port is not None:
         eval_cmd.extend(["--port", str(args.port)])

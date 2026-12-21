@@ -97,7 +97,57 @@ def parse_args():
         default=None,
         help="Directory to save evaluation results.",
     )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default="auto",
+        choices=["auto", "mlp", "gru", "lstm"],
+        help="Model architecture (auto detects from experiment_config.json).",
+    )
     return parser.parse_args()
+
+
+def detect_architecture(checkpoint_path, requested_arch):
+    """Resolve architecture from CLI flag or sibling experiment_config.json."""
+    if requested_arch != "auto":
+        return requested_arch
+    cfg_path = os.path.join(os.path.dirname(checkpoint_path), "experiment_config.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path) as f:
+                return json.load(f).get("arch", "mlp")
+        except Exception:
+            pass
+    return "auto"
+
+
+def load_policy_model(checkpoint_path, requested_arch="auto"):
+    """Load either PPO or RecurrentPPO checkpoint and return (model, is_recurrent)."""
+    arch = detect_architecture(checkpoint_path, requested_arch)
+    if arch == "mlp":
+        return PPO.load(checkpoint_path), False
+
+    if arch in ("gru", "lstm"):
+        try:
+            from sb3_contrib import RecurrentPPO
+        except ImportError as exc:
+            raise ImportError(
+                "sb3-contrib is required to load GRU/LSTM checkpoints. "
+                "Install it with: pip install sb3-contrib"
+            ) from exc
+        if arch == "gru":
+            import src.models.recurrent_policies  # noqa: F401
+        return RecurrentPPO.load(checkpoint_path), True
+
+    try:
+        return PPO.load(checkpoint_path), False
+    except Exception:
+        from sb3_contrib import RecurrentPPO
+        try:
+            import src.models.recurrent_policies  # noqa: F401
+        except ImportError:
+            pass
+        return RecurrentPPO.load(checkpoint_path), True
 
 
 def evaluate():
@@ -141,9 +191,9 @@ def evaluate():
     except Exception:
         pass
 
-    print("Loading baseline PPO model...")
-    model = PPO.load(checkpoint_path)
-    print("Model loaded successfully.\n")
+    print("Loading baseline model...")
+    model, is_recurrent = load_policy_model(checkpoint_path, args.arch)
+    print(f"Model loaded successfully (recurrent={is_recurrent}).\n")
 
     all_scenario_summaries = {}
 
@@ -176,11 +226,22 @@ def evaluate():
                 obs = env.reset()
                 done = False
                 final_info = {}
+                lstm_states = None
+                episode_starts = np.ones((1,), dtype=bool)
 
                 while not done:
-                    action, _ = model.predict(obs, deterministic=True)
+                    if is_recurrent:
+                        action, lstm_states = model.predict(
+                            obs,
+                            state=lstm_states,
+                            episode_start=episode_starts,
+                            deterministic=True,
+                        )
+                    else:
+                        action, _ = model.predict(obs, deterministic=True)
                     obs, reward, dones, infos = env.step(action)
                     done = dones[0]
+                    episode_starts = dones
                     final_info = infos[0]
 
                 telemetry = final_info.get("episode_telemetry", {})
