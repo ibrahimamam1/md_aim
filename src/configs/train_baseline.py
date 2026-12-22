@@ -50,6 +50,7 @@ from stable_baselines3.common.utils import set_random_seed
 from src.envs.alpha_env import AlphaEnv
 from src.envs.base_env_single import check_ports_available
 from src.models.attention_model import AttentionFeatureExtractor
+from src.wandb_utils import add_wandb_args, create_wandb_callback, init_wandb_run
 
 
 def parse_args():
@@ -96,6 +97,7 @@ def parse_args():
                         help="Checkpoint directory.")
     parser.add_argument("--tensorboard_dir", type=str, default=None,
                         help="TensorBoard log directory.")
+    add_wandb_args(parser)
     return parser.parse_args()
 
 
@@ -357,6 +359,7 @@ def train_run(cfg):
     print(f" Minibatch size  : {cfg.batch_size} | Epochs : {cfg.n_epochs}")
     print(f" Learning rate   : {cfg.learning_rate}")
     print(f" Seed            : {cfg.seed}")
+    print(f" W&B mode        : {cfg.wandb_mode} (project={cfg.wandb_project})")
     print("=" * 76 + "\n")
 
     set_random_seed(cfg.seed)
@@ -433,16 +436,23 @@ def train_run(cfg):
         verbose=1,
     )
 
+    wandb_run = init_wandb_run(cfg, default_run_name=run_name, log_dir=tensorboard_dir)
+    callbacks = [BaselineTelemetryCallback()]
+    if wandb_run is not None:
+        callbacks.append(create_wandb_callback(wandb_run))
+
     try:
         model.learn(
             total_timesteps=cfg.timesteps,
-            callback=BaselineTelemetryCallback(),
+            callback=callbacks,
         )
     finally:
         final_model_path = os.path.join(checkpoint_root, "final_model")
         model.save(final_model_path)
         print(f"\nModel checkpoint saved -> {final_model_path}.zip")
         vec_env.close()
+        if wandb_run is not None:
+            wandb_run.finish()
 
     print("\n--- TRAINING COMPLETE ---\n")
 

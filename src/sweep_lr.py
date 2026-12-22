@@ -39,6 +39,7 @@ from src.sweep_utils import (
     write_results_csv,
     write_summary_csv,
 )
+from src.wandb_utils import add_wandb_args, build_wandb_cli_args
 
 
 def parse_args():
@@ -113,6 +114,7 @@ def parse_args():
     parser.add_argument("--output_dir", type=str, default=None, help="Override sweep output directory.")
     parser.add_argument("--fail_fast", action="store_true", help="Abort sweep immediately if a run fails.")
     parser.add_argument("--dry_run", action="store_true", help="Print planned runs without executing.")
+    add_wandb_args(parser)
     return parser.parse_args()
 
 
@@ -249,6 +251,13 @@ def main():
             ]
             if args.port is not None:
                 train_cmd.extend(["--port", str(args.port)])
+            train_cmd.extend(
+                build_wandb_cli_args(
+                    args,
+                    default_group=os.path.basename(sweep_dir),
+                    run_name=f"lr_{lr_tag}_s{seed}",
+                )
+            )
 
             row = build_base_row(run_dir, seed, learning_rate=lr)
 

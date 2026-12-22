@@ -21,6 +21,9 @@ import subprocess
 import sys
 from datetime import datetime
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.wandb_utils import add_wandb_args, build_wandb_cli_args
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -67,6 +70,7 @@ def parse_args():
                         help="Scenarios to evaluate (S1..S5).")
     parser.add_argument("--n_sims", type=int, default=20,
                         help="Number of simulation runs per scenario.")
+    add_wandb_args(parser)
     return parser.parse_args()
 
 
@@ -108,6 +112,7 @@ def main():
         train_cmd.extend(["--batch_size", str(args.batch_size)])
     if args.port is not None:
         train_cmd.extend(["--port", str(args.port)])
+    train_cmd.extend(build_wandb_cli_args(args, run_name=args.wandb_run_name or run_name))
 
     print(">>> Training final model <<<")
     subprocess.run(train_cmd, check=True)
