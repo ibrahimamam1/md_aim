@@ -362,7 +362,7 @@ class Env_N(gym.Env, metaclass=ABCMeta):
             # Advance Simulator
             self.k.simulation.simulation_step()
             self.k.update(reset=False)
-            
+
             self._update_telemetry_step()
 
         # 3. Retrieve Observations
@@ -478,16 +478,30 @@ class Env_N(gym.Env, metaclass=ABCMeta):
         self.k.simulation.simulation_step()
         self.k.update(reset=True)
 
-        # Warmup steps only advance the simulation, not the episode clock.
-        while not self.k.vehicle.get_rl_ids():
+        # Warmup: advance the simulation with background traffic only.
+        # env_params.warmup_steps is given in seconds.
+        warmup_end = float(getattr(self.env_params, "warmup_steps", 0) or 0)
+        while self.k.kernel_api.simulation.getTime() < warmup_end:
             self._apply_non_rl_controls()
             self.k.simulation.simulation_step()
             self.k.update(reset=False)
             self.step_counter += 1
 
-        # Now that the agent exists, grab the FIRST real observation
-        rl_ids = self.k.vehicle.get_rl_ids()
-        self.agent_id = rl_ids[0]
+        # Insert exactly one RL ego vehicle on the West edge (E#L-X).
+        self._ego_episode_counter = getattr(self, "_ego_episode_counter", 0) + 1
+        ego_id = "ego_%d" % self._ego_episode_counter
+        self.k.vehicle.add(ego_id, "RL", "E#L-X", 0, 0, 0)
+        for _ in range(int(round(10.0 / self.sim_step))):
+            self.k.simulation.simulation_step()
+            self.k.update(reset=False)
+            self.step_counter += 1
+            if ego_id in self.k.vehicle.get_rl_ids():
+                break
+        if ego_id not in self.k.vehicle.get_rl_ids():
+            raise RuntimeError(
+                "Ego vehicle %s failed to enter the network." % ego_id
+            )
+        self.agent_id = ego_id
         self.telemetry["agent_spawn_time"] = self.time_counter
         self.k.vehicle.set_color(self.agent_id, (255, 0, 0))
             

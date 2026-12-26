@@ -187,7 +187,9 @@ def create_env_factory(args, worker_idx=0):
         root_dir, "networks", "100m_right_before_left.net.xml"
     )
 
-    # Training inflows: all medium (275 veh/h) on N, S, E; ego from West.
+    # Training inflows: all medium (275 veh/h) on N, S, E. The West edge
+    # (E#L-X) has no inflow; the environment inserts the single ego there
+    # after warmup.
     inflow = InFlows()
     inflow.add(veh_type="NonRL", edge="E#T-X", probability=275.0 / 3600.0,
                depart_lane=0, depart_speed=0, begin=1, color="green")
@@ -195,12 +197,10 @@ def create_env_factory(args, worker_idx=0):
                depart_lane=0, depart_speed=0, begin=1, color="green")
     inflow.add(veh_type="NonRL", edge="E#D-X", probability=275.0 / 3600.0,
                depart_lane=0, depart_speed=0, begin=1, color="green")
-    inflow.add(veh_type="RL", edge="E#L-X", probability=0.3,
-               depart_lane=0, depart_speed=0, begin=50, color="blue")
 
     vehicles = VehicleParams()
     rl_cfp = SumoCarFollowingParams(
-        speed_mode=1,
+        speed_mode=0,
         accel=2.6,
         decel=4.5,
         sigma=0.0,

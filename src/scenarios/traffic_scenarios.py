@@ -9,7 +9,8 @@ S3: All medium (275 veh/h on N, S, E).
 S4: Mixed medium-high (two edges at 275, one fixed edge at 400).
 S5: All high (400 veh/h on N, S, E).
 
-The West edge (E#L-X) is the ego spawn edge. It has no background inflow.
+The West edge (E#L-X) is the ego spawn edge. It has no inflow; the
+environment inserts exactly one ego vehicle there after warmup.
 """
 
 import os
@@ -42,7 +43,7 @@ HIGH_RATE = 400
 NON_WEST_EDGES = ("N", "S", "E")
 
 
-def build_inflows(traffic_rate, rl_prob=0.3, warmup_steps=50):
+def build_inflows(traffic_rate):
     """Builds InFlows from directional traffic rates (veh/hour)."""
     inflow = InFlows()
     inflow.add(
@@ -72,16 +73,8 @@ def build_inflows(traffic_rate, rl_prob=0.3, warmup_steps=50):
         begin=1,
         color="green",
     )
-    # No background traffic on the ego spawn edge (West / E#L-X).
-    inflow.add(
-        veh_type="RL",
-        edge="E#L-X",
-        probability=rl_prob,
-        depart_lane=0,
-        depart_speed=0,
-        begin=warmup_steps,
-        color="blue",
-    )
+    # No inflow on the ego spawn edge (West / E#L-X). The environment
+    # inserts the single ego vehicle there after warmup.
     return inflow
 
 
@@ -156,11 +149,11 @@ def get_scenario_definition(scenario_id, root_dir):
     else:
         raise ValueError(f"Unknown scenario ID: {scenario_id}. Choose S1..S5.")
 
-    inflows = build_inflows(traffic_rates, rl_prob=0.3, warmup_steps=warmup_steps)
+    inflows = build_inflows(traffic_rates)
 
     vehicles = VehicleParams()
     rl_cfp = SumoCarFollowingParams(
-        speed_mode=1,
+        speed_mode=0,
         accel=max_accel,
         decel=max_decel,
         sigma=0.0,
@@ -268,12 +261,14 @@ def create_scenario_env(
     root_dir,
     seed=None,
     port=None,
+    render=False,
 ):
     """Creates an AlphaEnv configured for the specified scenario."""
     from src.envs.alpha_env import AlphaEnv
 
     scen_def = get_scenario_definition(scenario_id, root_dir)
     sim_params = deepcopy(scen_def["sim_params"])
+    sim_params.render = bool(render)
     if port is not None:
         sim_params.port = int(port)
     if seed is not None:
